@@ -167,10 +167,11 @@ index dc9eaef..c5fae58 100644
  #include <sys/event.h>
  #include <stdio.h>
  #include <stdlib.h>
-@@ -116,6 +120,13 @@ int startQemuProcess(const char *dylibPath, int argc, const char **argv, const c
-     if (res < 0) {
-         return res;
-     }
+@@ -30,21 +34,34 @@ typedef struct {
+     int (*swtpm_main)(int argc, const char *argv[], const char *prgname, const char *iface);
+ } qemu_main_t;
+ 
++static void promoteMaltQemuPriority(void) {
 +    // Escape macOS background/App Nap E-core clamping (PRI=4) on headless/rebooted VM spawns
 +    setpriority(PRIO_DARWIN_PROCESS, 0, 0);
 +    task_category_policy_data_t maltCat = { .role = TASK_FOREGROUND_APPLICATION };
@@ -178,6 +179,36 @@ index dc9eaef..c5fae58 100644
 +    struct task_qos_policy maltQos = { .task_latency_qos_tier = LATENCY_QOS_TIER_0, .task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0 };
 +    task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&maltQos, TASK_QOS_POLICY_COUNT);
 +    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++}
++
+ // http://mac-os-x.10953.n7.nabble.com/Ensure-NSTask-terminates-when-parent-application-does-td31477.html
+ static void *WatchForParentTermination(void *args) {
+     pid_t ppid = getppid(); // get parent pid
+ 
+     int kq = kqueue();
+     if (kq != -1) {
+         struct kevent procEvent; // wait for parent to exit
+         EV_SET(&procEvent, // kevent
+                ppid, // ident
+                EVFILT_PROC, // filter
+                EV_ADD, // flags
+                NOTE_EXIT, // fflags
+                0, // data
+                0); // udata
+-        kevent(kq, &procEvent, 1, &procEvent, 1, NULL);
++        struct timespec keepAlive = { .tv_sec = 30, .tv_nsec = 0 };
++        while (kevent(kq, &procEvent, 1, &procEvent, 1, &keepAlive) == 0) {
++            promoteMaltQemuPriority();
++        }
+     }
+ 
+     exit(0);
+@@ -116,6 +133,8 @@ int startQemuProcess(const char *dylibPath, int argc, const char **argv, const c
+     if (res < 0) {
+         return res;
+     }
++    // Keep QEMU process and inherited vCPU/render threads on P-cores
++    promoteMaltQemuPriority();
      // launch qemu
      runQemu(&funcs, argc, argv, envp);
      return 0;

@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1126,6 +1127,8 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 }
 
 func main() {
+	// Keep heap RSS bounded under 4+ Gbps bursts while preserving high throughput
+	debug.SetMemoryLimit(64 << 20)
 	listenAddr := flag.String("listen", "127.0.0.1:0", "Listen address (unix:///path or host:port) for QEMU -netdev stream")
 	socketPath := flag.String("socket", "", "Optional Unix domain socket path shorthand (overrides -listen)")
 	statsFile := flag.String("stats-file", "", "Optional JSON stats output file on disconnect")
