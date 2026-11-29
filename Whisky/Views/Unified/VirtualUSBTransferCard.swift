@@ -12,6 +12,7 @@ struct VirtualUSBTransferCard: View {
     @State private var isDropTargeted = false
     @State private var isBusy = false
     @State private var isRepairingIME = false
+    @State private var autoOpenInGuest = true
     @State private var activeReceipt: VirtualUSBTransferReceipt?
     @State private var statusMessage: String?
     @State private var statusIsError = false
@@ -38,11 +39,15 @@ struct VirtualUSBTransferCard: View {
         AppAdaptiveRow {
             VStack(alignment: .leading, spacing: 4) {
                 Text("模拟 USB 极速传文件（跨屏传输）").font(.headline)
-                Text("将任意 .exe 安装包或文件夹拖入下方，1–2 秒打包为虚拟 USB 盘热插拔挂载到 Windows（MALT_USB 盘符），无需慢速串口或网络。")
+                Text("将任意 .exe 安装包或文件夹拖入下方，或直接拖入正在运行的 Windows 容器窗口，1–2 秒热挂载到 MALT_USB 并自动打开/运行。")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
         } trailing: {
             HStack(spacing: 8) {
+                Toggle("传入后自动打开", isOn: $autoOpenInGuest)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .disabled(isBusy)
                 Button("选择文件…", action: pickFiles)
                     .buttonStyle(.bordered)
                     .disabled(isBusy)
@@ -158,13 +163,20 @@ struct VirtualUSBTransferCard: View {
         statusIsError = false
         Task {
             do {
-                let receipt = try await orchestrator.mountFilesViaVirtualUSB(urls)
+                let receipt = try await orchestrator.mountFilesViaVirtualUSB(
+                    urls,
+                    autoOpenInGuest: autoOpenInGuest
+                )
                 await MainActor.run {
                     activeReceipt = receipt
                     statusIsError = false
-                    statusMessage = receipt.mountedLive
-                        ? "已通过模拟 USB 热挂载至容器（MALT_USB 盘符），可直接极速拷贝或运行。"
-                        : "已打包为模拟 USB 镜像；重开容器后即可在 Windows「此电脑」直接访问 MALT_USB。"
+                    if let action = receipt.autoOpenedAction {
+                        statusMessage = "\(action)（已热挂载至 MALT_USB）。"
+                    } else {
+                        statusMessage = receipt.mountedLive
+                            ? "已通过模拟 USB 热挂载至容器（MALT_USB 盘符），可直接极速拷贝或运行。"
+                            : "已打包为模拟 USB 镜像；重开容器后即可在 Windows「此电脑」直接访问 MALT_USB。"
+                    }
                     isBusy = false
                 }
             } catch {

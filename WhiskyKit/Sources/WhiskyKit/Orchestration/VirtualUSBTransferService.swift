@@ -10,6 +10,23 @@ public struct VirtualUSBTransferReceipt: Equatable, Sendable {
     public let imageFileName: String
     public let hasRemovableSlot: Bool
     public let mountedLive: Bool
+    public let autoOpenedAction: String?
+
+    public init(
+        fileNames: [String],
+        totalBytes: Int64,
+        imageFileName: String,
+        hasRemovableSlot: Bool,
+        mountedLive: Bool,
+        autoOpenedAction: String? = nil
+    ) {
+        self.fileNames = fileNames
+        self.totalBytes = totalBytes
+        self.imageFileName = imageFileName
+        self.hasRemovableSlot = hasRemovableSlot
+        self.mountedLive = mountedLive
+        self.autoOpenedAction = autoOpenedAction
+    }
 }
 
 public enum VirtualUSBTransferError: LocalizedError, Equatable, Sendable {
@@ -190,30 +207,6 @@ public enum VirtualUSBTransferService {
         )
     }
 
-    /// Temporarily enables wuauserv to install zh-CN IME dictionaries & pack, then restores pause.
-    public static func guestChineseIMERepairPowerShell() -> String {
-        """
-        $ErrorActionPreference='Continue';
-        $origWu=(Get-Service wuauserv -ErrorAction SilentlyContinue).StartType;
-        Set-Service wuauserv -StartupType Manual -ErrorAction SilentlyContinue;
-        Start-Service wuauserv -ErrorAction SilentlyContinue;
-        Start-Service UsoSvc -ErrorAction SilentlyContinue;
-        Add-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0' | Out-Null;
-        Install-Language -Language zh-CN -CopyToSettings -ErrorAction SilentlyContinue | Out-Null;
-        $state=(Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0').State;
-        if ($state -eq 'Installed') {
-          Set-WinUILanguageOverride -Language zh-CN -ErrorAction SilentlyContinue;
-          Set-WinSystemLocale -SystemLocale zh-CN -ErrorAction SilentlyContinue;
-          Write-Output 'ZH_CN_IME_REPAIR_INSTALLED';
-        } else {
-          Write-Output ('ZH_CN_IME_REPAIR_STATE=' + $state);
-        };
-        if ($origWu -eq 'Disabled') {
-          Stop-Service wuauserv -Force -ErrorAction SilentlyContinue;
-        }
-        """
-    }
-
     private static func isRemovableUSBDrive(_ drive: [String: Any]) -> Bool {
         let imageType = (drive["ImageType"] as? String ?? "").lowercased()
         let iface = (drive["Interface"] as? String ?? "").lowercased()
@@ -268,5 +261,106 @@ public enum VirtualUSBTransferService {
             }
         }
         return sum
+    }
+}
+
+public extension VirtualUSBTransferService {
+    /// Returns the single installer filename when the user dropped one .exe/.msi file.
+    static func preferredAutoLaunchInstaller(from fileNames: [String]) -> String? {
+        guard fileNames.count == 1, let only = fileNames.first else { return nil }
+        let trimmed = only.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              !trimmed.contains("..") else {
+            return nil
+        }
+        let lower = trimmed.lowercased()
+        return (lower.hasSuffix(".exe") || lower.hasSuffix(".msi")) ? trimmed : nil
+    }
+
+    /// Generates a PowerShell script that waits for MALT_USB in Windows and launches the
+    /// dropped installer (or opens File Explorer at MALT_USB) inside the interactive desktop.
+    static func guestAutoOpenPowerShell(
+        installerFileName: String?,
+        volumeLabel: String = volumeLabel
+    ) -> String {
+        let safeLabel = volumeLabel.replacingOccurrences(of: "'", with: "''")
+        let targetCheck = autoOpenTargetSnippet(installerFileName: installerFileName)
+        return """
+        $ErrorActionPreference='Continue';
+        $drive=$null;
+        for($i=0; $i -lt 20; $i++){
+          $v=Get-Volume -FileSystemLabel '\(safeLabel)' -ErrorAction SilentlyContinue | Select-Object -First 1;
+          if($v -and $v.DriveLetter){ $drive="$($v.DriveLetter):"; break }
+          Start-Sleep -Milliseconds 500;
+        }
+        if(-not $drive){ Write-Output 'MALT_USB_NOT_FOUND'; exit 1 }
+        \(targetCheck)
+        $exp=Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1;
+        if(-not $exp){ Write-Output 'MALT_USB_NO_DESKTOP'; exit 1 }
+        $own=Invoke-CimMethod -InputObject $exp -MethodName GetOwner;
+        $acct="$($own.Domain)\\$($own.User)";
+        $act=if($arg){ New-ScheduledTaskAction -Execute $exe -Argument $arg } `
+          else { New-ScheduledTaskAction -Execute $exe };
+        $pri=New-ScheduledTaskPrincipal -UserId $acct -LogonType Interactive -RunLevel Highest;
+        $set=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;
+        Register-ScheduledTask -TaskName 'MaltUSBAutoOpen' `
+          -Action $act -Principal $pri -Settings $set -Force | Out-Null;
+        Start-ScheduledTask -TaskName 'MaltUSBAutoOpen';
+        Start-Sleep -Milliseconds 400;
+        Unregister-ScheduledTask -TaskName 'MaltUSBAutoOpen' -Confirm:$false -ErrorAction SilentlyContinue;
+        Write-Output ("MALT_USB_OPENED:" + $tag);
+        """
+    }
+
+    private static func autoOpenTargetSnippet(installerFileName: String?) -> String {
+        if let name = installerFileName, preferredAutoLaunchInstaller(from: [name]) != nil {
+            let escaped = name.replacingOccurrences(of: "'", with: "''")
+            if name.lowercased().hasSuffix(".msi") {
+                return """
+                $target = "$drive\\\(escaped)";
+                $exe = 'msiexec.exe';
+                $arg = "/i `"$target`"";
+                $tag = "LAUNCH:$target";
+                """
+            }
+            return """
+            $target = "$drive\\\(escaped)";
+            $exe = $target;
+            $arg = '';
+            $tag = "LAUNCH:$target";
+            """
+        }
+        return """
+        $target = "$drive\\";
+        $exe = 'explorer.exe';
+        $arg = "`"$target`"";
+        $tag = "EXPLORER:$target";
+        """
+    }
+
+    /// Temporarily enables wuauserv to install zh-CN IME dictionaries & pack, then restores pause.
+    static func guestChineseIMERepairPowerShell() -> String {
+        """
+        $ErrorActionPreference='Continue';
+        $origWu=(Get-Service wuauserv -ErrorAction SilentlyContinue).StartType;
+        Set-Service wuauserv -StartupType Manual -ErrorAction SilentlyContinue;
+        Start-Service wuauserv -ErrorAction SilentlyContinue;
+        Start-Service UsoSvc -ErrorAction SilentlyContinue;
+        Add-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0' | Out-Null;
+        Install-Language -Language zh-CN -CopyToSettings -ErrorAction SilentlyContinue | Out-Null;
+        $state=(Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0').State;
+        if ($state -eq 'Installed') {
+          Set-WinUILanguageOverride -Language zh-CN -ErrorAction SilentlyContinue;
+          Set-WinSystemLocale -SystemLocale zh-CN -ErrorAction SilentlyContinue;
+          Write-Output 'ZH_CN_IME_REPAIR_INSTALLED';
+        } else {
+          Write-Output ('ZH_CN_IME_REPAIR_STATE=' + $state);
+        };
+        if ($origWu -eq 'Disabled') {
+          Stop-Service wuauserv -Force -ErrorAction SilentlyContinue;
+        }
+        """
     }
 }

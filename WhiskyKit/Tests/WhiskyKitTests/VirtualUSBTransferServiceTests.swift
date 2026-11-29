@@ -87,4 +87,32 @@ final class VirtualUSBTransferServiceTests: XCTestCase {
         XCTAssertTrue(script.contains("Install-Language -Language zh-CN"))
         XCTAssertTrue(script.contains("ZH_CN_IME_REPAIR_INSTALLED"))
     }
+
+    func testPreferredAutoLaunchInstallerFiltersSingleExeOrMsiOnly() {
+        XCTAssertEqual(
+            VirtualUSBTransferService.preferredAutoLaunchInstaller(from: ["WeGameSetup.exe"]),
+            "WeGameSetup.exe"
+        )
+        XCTAssertEqual(
+            VirtualUSBTransferService.preferredAutoLaunchInstaller(from: ["Steam.MSI"]),
+            "Steam.MSI"
+        )
+        XCTAssertNil(VirtualUSBTransferService.preferredAutoLaunchInstaller(from: ["a.exe", "b.exe"]))
+        XCTAssertNil(VirtualUSBTransferService.preferredAutoLaunchInstaller(from: ["archive.zip"]))
+        XCTAssertNil(VirtualUSBTransferService.preferredAutoLaunchInstaller(from: ["../evil.exe"]))
+    }
+
+    func testGuestAutoOpenPowerShellHandlesExeMsiAndExplorerFallback() {
+        let exeScript = VirtualUSBTransferService.guestAutoOpenPowerShell(installerFileName: "GameSetup.exe")
+        XCTAssertTrue(exeScript.contains("Get-Volume -FileSystemLabel 'MALT_USB'"))
+        XCTAssertTrue(exeScript.contains("GameSetup.exe"))
+        XCTAssertTrue(exeScript.contains("MALT_USB_OPENED:"))
+
+        let msiScript = VirtualUSBTransferService.guestAutoOpenPowerShell(installerFileName: "Tool.msi")
+        XCTAssertTrue(msiScript.contains("msiexec.exe"))
+        XCTAssertTrue(msiScript.contains("Tool.msi"))
+
+        let folderScript = VirtualUSBTransferService.guestAutoOpenPowerShell(installerFileName: nil)
+        XCTAssertTrue(folderScript.contains("explorer.exe"))
+    }
 }

@@ -410,7 +410,10 @@ public extension UnifiedRuntimeOrchestrator {
   }
 
   /// Packages host files into an ISO and hot-mounts it via the virtual removable USB drive slot.
-  func mountFilesViaVirtualUSB(_ sourceURLs: [URL]) async throws -> VirtualUSBTransferReceipt {
+  func mountFilesViaVirtualUSB(
+    _ sourceURLs: [URL],
+    autoOpenInGuest: Bool = true
+  ) async throws -> VirtualUSBTransferReceipt {
     let resolved = resolvedRuntimePaths()
     guard let vmPath = resolved.playableVMBundlePath,
       UnifiedRuntimeDiscovery.isUsablePlayableVMBundle(vmPath, fileManager: fileManager)
@@ -427,7 +430,7 @@ public extension UnifiedRuntimeOrchestrator {
     if !isRunning {
       _ = try? VirtualUSBTransferService.ensureRemovableUSBSlot(in: vmPath, fileManager: fileManager)
     }
-    return try await VirtualUSBTransferService.stageAndMountFiles(
+    let receipt = try await VirtualUSBTransferService.stageAndMountFiles(
       sourceURLs,
       vmBundlePath: vmPath,
       vmIdentifier: vmID,
@@ -435,6 +438,46 @@ public extension UnifiedRuntimeOrchestrator {
       commandRunner: commandRunner,
       fileManager: fileManager
     )
+    guard receipt.mountedLive, autoOpenInGuest,
+      let control = resolvedContainerControlBinary(resolved: resolved)
+    else {
+      return receipt
+    }
+    let action = await autoOpenVirtualUSBInGuest(
+      control: control,
+      vmIdentifier: vmID,
+      fileNames: receipt.fileNames
+    )
+    return VirtualUSBTransferReceipt(
+      fileNames: receipt.fileNames,
+      totalBytes: receipt.totalBytes,
+      imageFileName: receipt.imageFileName,
+      hasRemovableSlot: receipt.hasRemovableSlot,
+      mountedLive: receipt.mountedLive,
+      autoOpenedAction: action
+    )
+  }
+
+  private func autoOpenVirtualUSBInGuest(
+    control: String,
+    vmIdentifier: String,
+    fileNames: [String]
+  ) async -> String? {
+    let installer = VirtualUSBTransferService.preferredAutoLaunchInstaller(from: fileNames)
+    let script = VirtualUSBTransferService.guestAutoOpenPowerShell(installerFileName: installer)
+    let encoded = ContainerGuestDispatcher.encodedPowerShell(script)
+    let execRes = try? await commandRunner(
+      control,
+      ["exec", vmIdentifier, "--cmd", "powershell.exe", "-NoProfile", "-EncodedCommand", encoded],
+      ["__DEMOAPP_TIMEOUT_SECONDS": "25"]
+    )
+    if let stdout = execRes?.stdout, stdout.contains("MALT_USB_OPENED:LAUNCH:") {
+      return installer.map { "已在 Windows 桌面自动启动「\($0)」" }
+    }
+    if let stdout = execRes?.stdout, stdout.contains("MALT_USB_OPENED:EXPLORER:") {
+      return "已在 Windows 桌面自动打开 MALT_USB 盘符"
+    }
+    return nil
   }
 
   /// Ejects the mounted virtual USB transfer drive and removes the temporary ISO.
