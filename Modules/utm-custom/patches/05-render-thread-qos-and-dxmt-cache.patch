@@ -98,15 +98,18 @@ diff --git a/QEMUHelper/QEMUHelper.m b/QEMUHelper/QEMUHelper.m
 index 8732be8..0d3b55c 100644
 --- a/QEMUHelper/QEMUHelper.m
 +++ b/QEMUHelper/QEMUHelper.m
-@@ -15,6 +15,7 @@
+@@ -15,6 +15,10 @@
  //
  
  #import "QEMUHelper.h"
++#include <mach/mach.h>
++#include <mach/task_policy.h>
 +#include <pthread/qos.h>
++#include <sys/resource.h>
  #import "QEMUHelperDelegate.h"
  #import <stdio.h>
  #import <signal.h>
-@@ -26,6 +27,7 @@ @interface QEMUHelper ()
+@@ -26,6 +30,7 @@ @interface QEMUHelper ()
  @property (nonatomic) NSMutableArray<NSURL *> *urls;
  @property (nonatomic, nullable) NSTask *childTask;
  @property (nonatomic, nullable) tokenCallback_t activeToken;
@@ -114,11 +117,16 @@ index 8732be8..0d3b55c 100644
  
  @end
  
-@@ -138,7 +140,17 @@ - (void)startQemuTask:(NSString *)binName standardOutput:(NSFileHandle *)standar
+@@ -138,7 +143,22 @@ - (void)startQemuTask:(NSString *)binName standardOutput:(NSFileHandle *)standar
      if (self.currentDirectoryPath) {
          task.currentDirectoryURL = [NSURL fileURLWithPath:self.currentDirectoryPath];
      }
 -    task.qualityOfService = NSQualityOfServiceUserInitiated;
++    setpriority(PRIO_DARWIN_PROCESS, 0, 0);
++    task_category_policy_data_t maltCat = { .role = TASK_FOREGROUND_APPLICATION };
++    task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&maltCat, TASK_CATEGORY_POLICY_COUNT);
++    struct task_qos_policy maltQos = { .task_latency_qos_tier = LATENCY_QOS_TIER_0, .task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0 };
++    task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&maltQos, TASK_QOS_POLICY_COUNT);
 +    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 +    task.qualityOfService = NSQualityOfServiceUserInteractive;
 +    @synchronized (self) {
@@ -133,7 +141,7 @@ index 8732be8..0d3b55c 100644
      task.terminationHandler = ^(NSTask *task) {
          _self.childTask = nil;
          [_self.connection.remoteObjectProxy processHasExited:task.terminationStatus message:nil];
-@@ -188,6 +200,10 @@ - (void)invalidateToken {
+@@ -188,6 +208,10 @@ - (void)invalidateToken {
              self.activeToken(YES);
          }
          self.activeToken = nil;
@@ -148,19 +156,27 @@ diff --git a/QEMULauncher/Bootstrap.c b/QEMULauncher/Bootstrap.c
 index dc9eaef..c5fae58 100644
 --- a/QEMULauncher/Bootstrap.c
 +++ b/QEMULauncher/Bootstrap.c
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,10 @@
  #include "Bootstrap.h"
  #include <dlfcn.h>
  #include <pthread.h>
++#include <mach/mach.h>
++#include <mach/task_policy.h>
 +#include <pthread/qos.h>
++#include <sys/resource.h>
  #include <sys/event.h>
  #include <stdio.h>
  #include <stdlib.h>
-@@ -116,6 +117,8 @@ int startQemuProcess(const char *dylibPath, int argc, const char **argv, const c
+@@ -116,6 +120,13 @@ int startQemuProcess(const char *dylibPath, int argc, const char **argv, const c
      if (res < 0) {
          return res;
      }
-+    // Promote macOS QEMU process and inherited vCPU/render threads to interactive QoS for P-core scheduling
++    // Escape macOS background/App Nap E-core clamping (PRI=4) on headless/rebooted VM spawns
++    setpriority(PRIO_DARWIN_PROCESS, 0, 0);
++    task_category_policy_data_t maltCat = { .role = TASK_FOREGROUND_APPLICATION };
++    task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&maltCat, TASK_CATEGORY_POLICY_COUNT);
++    struct task_qos_policy maltQos = { .task_latency_qos_tier = LATENCY_QOS_TIER_0, .task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0 };
++    task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&maltQos, TASK_QOS_POLICY_COUNT);
 +    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
      // launch qemu
      runQemu(&funcs, argc, argv, envp);

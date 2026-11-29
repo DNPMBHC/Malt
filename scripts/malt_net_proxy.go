@@ -11,6 +11,7 @@ static int set_user_interactive_qos(void) {
 import "C"
 
 import (
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"flag"
@@ -36,15 +37,16 @@ var (
 )
 
 const (
-	tcpMSS         = 1460
-	tcpFlagFIN     = 0x01
-	tcpFlagSYN     = 0x02
-	tcpFlagRST     = 0x04
-	tcpFlagPSH     = 0x08
-	tcpFlagACK     = 0x10
-	tcpStateSynRcv = 1
-	tcpStateEstab  = 2
-	tcpStateClosed = 3
+	tcpMSS          = 1460
+	tcpLocalWScale  = 7 // 65535 << 7 = ~8 MiB receive window
+	tcpFlagFIN      = 0x01
+	tcpFlagSYN      = 0x02
+	tcpFlagRST      = 0x04
+	tcpFlagPSH      = 0x08
+	tcpFlagACK      = 0x10
+	tcpStateSynRcv  = 1
+	tcpStateEstab   = 2
+	tcpStateClosed  = 3
 )
 
 type flowKey struct {
@@ -68,22 +70,27 @@ type tcpSeg struct {
 }
 
 type tcpFlow struct {
-	key        flowKey
-	guestMAC   [6]byte
-	srcIP      [4]byte
-	dstIP      [4]byte
-	conn       net.Conn
-	mu         sync.Mutex
-	state      int
-	sndUna     uint32
-	sndNxt     uint32
-	rcvNxt     uint32
-	peerWin    uint32
-	unacked    []*tcpSeg
-	guestFin   bool
-	hostFin    bool
-	closed     bool
-	notifyCh   chan struct{}
+	key            flowKey
+	guestMAC       [6]byte
+	srcIP          [4]byte
+	dstIP          [4]byte
+	conn           net.Conn
+	mu             sync.Mutex
+	state          int
+	sndUna         uint32
+	sndNxt         uint32
+	rcvNxt         uint32
+	peerWin        uint32
+	peerWScale     uint8
+	wscaleEnabled  bool
+	pendingAckPkts int
+	unacked        []*tcpSeg
+	guestFin       bool
+	hostFin        bool
+	closed         bool
+	notifyCh       chan struct{}
+	writeCh        chan []byte
+	writeCloseOnce sync.Once
 }
 
 type proxyStats struct {
@@ -483,6 +490,43 @@ func (p *proxyState) handleUDP(guestMAC [6]byte, srcIP, dstIP [4]byte, udp []byt
 	}
 }
 
+func parseTCPWScale(opts []byte) (uint8, bool) {
+	for i := 0; i < len(opts); {
+		kind := opts[i]
+		if kind == 0 {
+			break
+		}
+		if kind == 1 {
+			i++
+			continue
+		}
+		if i+1 >= len(opts) {
+			break
+		}
+		olen := int(opts[i+1])
+		if olen < 2 || i+olen > len(opts) {
+			break
+		}
+		if kind == 3 && olen == 3 {
+			shift := opts[i+2]
+			if shift > 14 {
+				shift = 14
+			}
+			return shift, true
+		}
+		i += olen
+	}
+	return 0, false
+}
+
+func buildSynAckOptions(wscaleEnabled bool) []byte {
+	if wscaleEnabled {
+		// MSS (4 bytes) + NOP (1 byte) + WScale (3 bytes) = 8 bytes (4-byte aligned)
+		return []byte{2, 4, byte(tcpMSS >> 8), byte(tcpMSS & 0xff), 1, 3, 3, tcpLocalWScale}
+	}
+	return []byte{2, 4, byte(tcpMSS >> 8), byte(tcpMSS & 0xff)}
+}
+
 func (p *proxyState) closeTCPFlow(f *tcpFlow, sendRST bool) {
 	f.mu.Lock()
 	if f.closed {
@@ -495,6 +539,12 @@ func (p *proxyState) closeTCPFlow(f *tcpFlow, sendRST bool) {
 	seq := f.sndNxt
 	ack := f.rcvNxt
 	f.mu.Unlock()
+
+	f.writeCloseOnce.Do(func() {
+		if f.writeCh != nil {
+			close(f.writeCh)
+		}
+	})
 
 	if sendRST {
 		p.enqueue(p.buildTCPEtherFrame(f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort, seq, ack, tcpFlagRST|tcpFlagACK, 0, nil, nil))
@@ -509,6 +559,40 @@ func (p *proxyState) closeTCPFlow(f *tcpFlow, sendRST bool) {
 	p.mu.Unlock()
 }
 
+func (p *proxyState) tcpHostWriter(f *tcpFlow) {
+	if f == nil || f.conn == nil {
+		return
+	}
+	runtime.LockOSThread()
+	C.set_user_interactive_qos()
+	const maxBatch = 256 * 1024
+	batch := make([]byte, 0, maxBatch)
+	for first := range f.writeCh {
+		batch = append(batch[:0], first...)
+		// Coalesce any additional queued guest payloads into a single syscall
+		for len(batch) < maxBatch {
+			select {
+			case more, ok := <-f.writeCh:
+				if !ok {
+					goto flush
+				}
+				batch = append(batch, more...)
+			default:
+				goto flush
+			}
+		}
+	flush:
+		if len(batch) == 0 {
+			continue
+		}
+		if _, err := f.conn.Write(batch); err != nil {
+			p.closeTCPFlow(f, true)
+			return
+		}
+		atomic.AddUint64(&p.stats.TCPGuestToHost, uint64(len(batch)))
+	}
+}
+
 func (p *proxyState) tcpRetransmitLoop(f *tcpFlow) {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
@@ -517,6 +601,15 @@ func (p *proxyState) tcpRetransmitLoop(f *tcpFlow) {
 		if f.closed {
 			f.mu.Unlock()
 			return
+		}
+		if f.pendingAckPkts > 0 {
+			f.pendingAckPkts = 0
+			seq := f.sndNxt
+			ack := f.rcvNxt
+			p.enqueue(p.buildTCPEtherFrame(
+				f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort,
+				seq, ack, tcpFlagACK, 65535, nil, nil,
+			))
 		}
 		now := time.Now()
 		for _, seg := range f.unacked {
@@ -531,7 +624,7 @@ func (p *proxyState) tcpRetransmitLoop(f *tcpFlow) {
 				atomic.AddUint64(&p.stats.TCPRetransmits, 1)
 				var opts []byte
 				if seg.flags&tcpFlagSYN != 0 {
-					opts = []byte{2, 4, byte(tcpMSS >> 8), byte(tcpMSS & 0xff)}
+					opts = buildSynAckOptions(f.wscaleEnabled)
 				}
 				p.enqueue(p.buildTCPEtherFrame(
 					f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort,
@@ -549,7 +642,7 @@ func (p *proxyState) tcpHostReader(f *tcpFlow) {
 	}
 	runtime.LockOSThread()
 	C.set_user_interactive_qos()
-	buf := make([]byte, tcpMSS*8)
+	buf := make([]byte, 64*1024)
 	for {
 		n, err := f.conn.Read(buf)
 		if n > 0 {
@@ -649,7 +742,7 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 		return
 	}
 	flags := tcp[13]
-	win := uint32(binary.BigEndian.Uint16(tcp[14:16]))
+	rawWin := uint32(binary.BigEndian.Uint16(tcp[14:16]))
 	payload := tcp[hdrLen:]
 	key := flowKey{srcPort: srcPort, dstIP: dstIP, dstPort: dstPort}
 
@@ -665,13 +758,14 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 
 	if flags&tcpFlagSYN != 0 && flags&tcpFlagACK == 0 {
 		atomic.AddUint64(&p.stats.TCPSyn, 1)
+		peerShift, wscaleOK := parseTCPWScale(tcp[20:hdrLen])
 		p.mu.Lock()
 		if existing, ok := p.tcpFlows[key]; ok {
 			p.mu.Unlock()
 			existing.mu.Lock()
 			if existing.state == tcpStateSynRcv {
 				if existing.conn != nil {
-					opts := []byte{2, 4, byte(tcpMSS >> 8), byte(tcpMSS & 0xff)}
+					opts := buildSynAckOptions(existing.wscaleEnabled)
 					p.enqueue(p.buildTCPEtherFrame(
 						guestMAC, dstIP, srcIP, dstPort, srcPort,
 						existing.sndUna, existing.rcvNxt, tcpFlagSYN|tcpFlagACK, 65535, opts, nil,
@@ -686,16 +780,19 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 		}
 		iss := 0x15000000 + atomic.AddUint32(&p.issCounter, 65537)
 		f := &tcpFlow{
-			key:      key,
-			guestMAC: guestMAC,
-			srcIP:    srcIP,
-			dstIP:    dstIP,
-			state:    tcpStateSynRcv,
-			sndUna:   iss,
-			sndNxt:   iss + 1,
-			rcvNxt:   seq + 1,
-			peerWin:  win,
-			notifyCh: make(chan struct{}, 1),
+			key:           key,
+			guestMAC:      guestMAC,
+			srcIP:         srcIP,
+			dstIP:         dstIP,
+			state:         tcpStateSynRcv,
+			sndUna:        iss,
+			sndNxt:        iss + 1,
+			rcvNxt:        seq + 1,
+			peerWin:       rawWin,
+			peerWScale:    peerShift,
+			wscaleEnabled: wscaleOK,
+			notifyCh:      make(chan struct{}, 1),
+			writeCh:       make(chan []byte, 4096),
 		}
 		p.tcpFlows[key] = f
 		p.mu.Unlock()
@@ -725,13 +822,15 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 				sentAt: time.Now(),
 			})
 			rcv := f.rcvNxt
+			ws := f.wscaleEnabled
 			f.mu.Unlock()
 
-			opts := []byte{2, 4, byte(tcpMSS >> 8), byte(tcpMSS & 0xff)}
+			opts := buildSynAckOptions(ws)
 			p.enqueue(p.buildTCPEtherFrame(
 				guestMAC, dstIP, srcIP, dstPort, srcPort,
 				iss, rcv, tcpFlagSYN|tcpFlagACK, 65535, opts, nil,
 			))
+			go p.tcpHostWriter(f)
 			go p.tcpRetransmitLoop(f)
 		}()
 		return
@@ -750,8 +849,12 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 		f.mu.Unlock()
 		return
 	}
-	if win > 0 {
-		f.peerWin = win
+	if rawWin > 0 {
+		if f.wscaleEnabled {
+			f.peerWin = rawWin << f.peerWScale
+		} else {
+			f.peerWin = rawWin
+		}
 	}
 	if flags&tcpFlagACK != 0 {
 		if seqLess(f.sndUna, ack) && seqLessEq(ack, f.sndNxt) {
@@ -786,7 +889,12 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 			toWrite = make([]byte, len(payload))
 			copy(toWrite, payload)
 			f.rcvNxt += uint32(len(payload))
-			sendAck = true
+			f.pendingAckPkts++
+			// Coalesce ACKs every 4 full MSS segments, or immediately on PSH / short segment
+			if f.pendingAckPkts >= 4 || flags&tcpFlagPSH != 0 || len(payload) < tcpMSS {
+				sendAck = true
+				f.pendingAckPkts = 0
+			}
 		} else if seqLess(seq, f.rcvNxt) {
 			overlap := int(f.rcvNxt - seq)
 			if overlap < len(payload) {
@@ -795,8 +903,11 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 				f.rcvNxt += uint32(len(toWrite))
 			}
 			sendAck = true
+			f.pendingAckPkts = 0
 		} else {
+			// Out-of-order segment: immediately send duplicate ACK so sender recovers fast
 			sendAck = true
+			f.pendingAckPkts = 0
 		}
 	}
 
@@ -806,26 +917,41 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 		f.guestFin = true
 		gotFin = true
 		sendAck = true
+		f.pendingAckPkts = 0
 	}
 
 	curSeq := f.sndNxt
 	curAck := f.rcvNxt
 	conn := f.conn
 	bothDone := f.guestFin && f.hostFin && len(f.unacked) == 0
+	// Advertise scaled receive window (cap at 65535 raw; with WScale=7 -> ~8 MiB)
+	advWin := uint16(65535)
+	if len(f.writeCh) > cap(f.writeCh)*3/4 {
+		advWin = 16384
+	}
 	f.mu.Unlock()
 
 	if len(toWrite) > 0 && conn != nil {
-		_ = conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
-		if _, err := conn.Write(toWrite); err != nil {
-			p.closeTCPFlow(f, true)
-			return
-		}
-		atomic.AddUint64(&p.stats.TCPGuestToHost, uint64(len(toWrite)))
+		// Non-blocking enqueue to dedicated per-flow writer goroutine (keeps RX loop fast)
+		func() {
+			defer func() { _ = recover() }()
+			select {
+			case f.writeCh <- toWrite:
+			default:
+				// Backpressure fallback: block briefly rather than drop in-order TCP data
+				f.writeCh <- toWrite
+			}
+		}()
 	}
 	if sendAck {
-		p.enqueue(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, curSeq, curAck, tcpFlagACK, 65535, nil, nil))
+		p.enqueue(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, curSeq, curAck, tcpFlagACK, advWin, nil, nil))
 	}
 	if gotFin && conn != nil {
+		f.writeCloseOnce.Do(func() {
+			if f.writeCh != nil {
+				close(f.writeCh)
+			}
+		})
 		if tc, ok := conn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
@@ -931,11 +1057,30 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 		defer wg.Done()
 		runtime.LockOSThread()
 		C.set_user_interactive_qos()
-		var hdr [4]byte
+		const txFlushCap = 256 * 1024
+		outBuf := make([]byte, 0, txFlushCap)
+		appendFrame := func(frame []byte) {
+			n := uint32(len(frame))
+			outBuf = append(outBuf, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+			outBuf = append(outBuf, frame...)
+		}
 		for frame := range st.txCh {
-			binary.BigEndian.PutUint32(hdr[:], uint32(len(frame)))
-			bufs := net.Buffers{hdr[:], frame}
-			if _, err := bufs.WriteTo(conn); err != nil {
+			outBuf = outBuf[:0]
+			appendFrame(frame)
+			// Coalesce queued TX frames into a single write syscall
+			for len(outBuf) < txFlushCap-2048 {
+				select {
+				case more, ok := <-st.txCh:
+					if !ok {
+						goto flushTx
+					}
+					appendFrame(more)
+				default:
+					goto flushTx
+				}
+			}
+		flushTx:
+			if _, err := conn.Write(outBuf); err != nil {
 				return
 			}
 		}
@@ -960,20 +1105,22 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 
 	runtime.LockOSThread()
 	C.set_user_interactive_qos()
+	br := bufio.NewReaderSize(conn, 256*1024)
+	rxBuf := make([]byte, 65536)
 	var hdr [4]byte
 	for {
-		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
 			break
 		}
 		n := binary.BigEndian.Uint32(hdr[:])
 		if n == 0 || n > 65536 {
 			break
 		}
-		buf := make([]byte, n)
-		if _, err := io.ReadFull(conn, buf); err != nil {
+		frame := rxBuf[:n]
+		if _, err := io.ReadFull(br, frame); err != nil {
 			break
 		}
-		st.handleFrame(buf)
+		st.handleFrame(frame)
 	}
 	wg.Wait()
 }
