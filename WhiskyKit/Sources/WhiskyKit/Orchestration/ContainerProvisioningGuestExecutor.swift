@@ -80,9 +80,10 @@ struct ContainerProvisioningGuestExecutor: Sendable {
             $fseOff=([int](Get-ItemProperty $g -EA SilentlyContinue).GameDVR_FSEBehaviorMode -eq 2);
         }
         $cb=($null -ne (Get-ScheduledTask -TaskName 'MaltCursorBridge' -EA SilentlyContinue));
+        $cbRun=($null -ne (Get-Process -Name 'MaltCursorBridge' -EA SilentlyContinue));
         $report=@{ viogpu3dPresent=[bool]$hasVioGpu; driverName=$adapter; secureBootEnabled=[bool]$sb;
             overlayDisabled=[bool]$ovOff; userTransparencyDisabled=[bool]$trOff;
-            fseDisabled=[bool]$fseOff; cursorBridgeInstalled=[bool]$cb };
+            fseDisabled=[bool]$fseOff; cursorBridgeInstalled=[bool]$cb; cursorBridgeRunning=[bool]$cbRun };
         Write-Output ('MALT_GFX_PROBE_V1=' + ($report | ConvertTo-Json -Compress));
         """
     }
@@ -191,6 +192,53 @@ struct ContainerProvisioningGuestExecutor: Sendable {
                 "容器内清晰渲染策略（Overlay/透明效果/全屏优化）尚未生效，请重新执行 v3.3 容器优化。"
             )
         }
+    }
+}
+
+extension ContainerProvisioningGuestExecutor {
+    /// Lightweight startup self-check & self-heal for existing containers:
+    /// ensures v3.3 clear-text (DisableOverlays/MPO/transparency) and MaltCursorBridge are active.
+    func ensureDisplayAndCursorHealthOnLaunch(
+        vmIdentifier: String, resolved: ResolvedRuntimePaths, fileManager: FileManager
+    ) async -> String? {
+        guard let control = resolvedControlBinary(resolved: resolved, fileManager: fileManager),
+              (try? await waitForGuestReady(controlBinary: control, vmIdentifier: vmIdentifier)) != nil,
+              let output = try? await execGuestPowerShell(
+                controlBinary: control, vmIdentifier: vmIdentifier,
+                script: Self.graphicsProbeScript(), timeout: 25
+              ),
+              let probe = try? parseJSONReport(
+                ContainerGraphicsNetworkProbe.self, from: output, marker: "MALT_GFX_PROBE_V1="
+              ) else {
+            return nil
+        }
+        let renderHealthy = (probe.overlayDisabled == true)
+            && (probe.userTransparencyDisabled == true)
+            && (probe.fseDisabled == true)
+        let bridgeInstalled = (probe.cursorBridgeInstalled == true)
+        let bridgeRunning = (probe.cursorBridgeRunning == true)
+        if renderHealthy && bridgeInstalled && bridgeRunning {
+            return nil
+        }
+        if renderHealthy && bridgeInstalled && !bridgeRunning {
+            let startScript = "Start-ScheduledTask -TaskName 'MaltCursorBridge' -ErrorAction SilentlyContinue"
+            _ = try? await execGuestPowerShell(
+                controlBinary: control, vmIdentifier: vmIdentifier, script: startScript, timeout: 15
+            )
+            return "已自动拉起全屏鼠标桥接服务（MaltCursorBridge）。"
+        }
+        guard let applyScript = resolved.optimizerApplyScriptPath,
+              let profilePath = resolved.optimizerProfilePath,
+              fileManager.isReadableFile(atPath: applyScript),
+              fileManager.isReadableFile(atPath: profilePath) else {
+            return nil
+        }
+        if (try? await runGuestOptimization(
+            vmIdentifier: vmIdentifier, resolved: resolved, fileManager: fileManager
+        )) != nil {
+            return "已自动为当前容器同步 v3.3 清晰文字与全屏鼠标修复。"
+        }
+        return nil
     }
 }
 

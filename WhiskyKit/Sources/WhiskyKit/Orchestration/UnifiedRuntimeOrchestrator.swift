@@ -96,6 +96,7 @@ public final class UnifiedRuntimeOrchestrator: ObservableObject, @unchecked Send
   private let managedUserNetProxy: ManagedUserNetProxyService
   private let vmnetStatusProbe: @Sendable () -> NativeVMNetStatus
   private let telemetryCollector: GameTelemetryCollector
+  private var guestSelfHealTask: Task<Void, Never>?
 
   public init(
     libraryStore: UnifiedGameLibraryStore = UnifiedGameLibraryStore(),
@@ -407,6 +408,34 @@ public extension UnifiedRuntimeOrchestrator {
       libraryStore.upsert(updated)
     }
     lastStatusMessage = "Windows 容器已打开，请直接在容器桌面中启动游戏或登录器。"
+    scheduleGuestDisplayAndCursorSelfHeal(vmPath: vmPath, resolved: resolved)
+  }
+
+  private func scheduleGuestDisplayAndCursorSelfHeal(
+    vmPath: String,
+    resolved: ResolvedRuntimePaths
+  ) {
+    guestSelfHealTask?.cancel()
+    guard let vmID = try? ContainerGuestDispatcher.vmIdentifier(bundlePath: vmPath) else { return }
+    let executor = ContainerProvisioningGuestExecutor(
+      configuration: configuration,
+      commandRunner: commandRunner,
+      vmnetStatusProvider: vmnetStatusProbe,
+      shaderCacheOverrideURL: nil,
+      guestReadinessVerifier: nil
+    )
+    let localFileManager = fileManager
+    guestSelfHealTask = Task.detached(priority: .utility) { [weak self] in
+      if let message = await executor.ensureDisplayAndCursorHealthOnLaunch(
+        vmIdentifier: vmID,
+        resolved: resolved,
+        fileManager: localFileManager
+      ) {
+        await MainActor.run {
+          self?.lastStatusMessage = message
+        }
+      }
+    }
   }
 
   /// Packages host files into an ISO and hot-mounts it via the virtual removable USB drive slot.

@@ -34,7 +34,8 @@ struct ContainerGuestOptimizationReport: Decodable, Sendable {
 struct ContainerGraphicsNetworkProbe: Decodable, Sendable {
     let viogpu3dPresent, secureBootEnabled: Bool
     let driverName: String
-    let overlayDisabled, userTransparencyDisabled, fseDisabled, cursorBridgeInstalled: Bool?
+    let overlayDisabled, userTransparencyDisabled, fseDisabled: Bool?
+    let cursorBridgeInstalled, cursorBridgeRunning: Bool?
 }
 
 struct ContainerProvisioningCheckpoint: Codable, Equatable, Sendable {
