@@ -845,6 +845,7 @@ extension UnifiedRuntimeOrchestrator {
         await appShellSessionBridge.invalidate(bindingID: state.id)
         throw UnifiedOrchestrationError.commandFailed("容器引擎未能准备资源设置，未启动 Windows。")
       }
+      await waitForFreshHelperScriptingBridge(helper)
     } else { preparedBinding = nil }
     try await ContainerResourceConfigurator.apply(
       settings, bundlePath: vmPath, controlBinaryPath: dispatcher.controlBinaryPath,
@@ -982,12 +983,15 @@ extension UnifiedRuntimeOrchestrator {
       throw UnifiedOrchestrationError.commandFailed("容器引擎未能启动，请检查容器配置和系统虚拟化支持。")
     }
     await appShellSessionBridge.recordHelperIdentity(await helperIdentityProbe(helper), bindingID: stateFile.id)
-    if fileManager.isExecutableFile(atPath: helper) {
-      // Allow freshly launched MaltContainerHelper to finish initializing its ScriptingBridge sdef
-      // before utmctl sends the first AppleEvent (prevents cold-start SIGABRT in utmctl).
-      try? await Task.sleep(for: .seconds(2.5))
-    }
+    await waitForFreshHelperScriptingBridge(helper)
     return stateFile
+  }
+
+  private func waitForFreshHelperScriptingBridge(_ helper: String) async {
+    guard fileManager.isExecutableFile(atPath: helper) else { return }
+    // Allow freshly launched MaltContainerHelper to finish initializing its ScriptingBridge sdef
+    // before utmctl sends the first AppleEvent (prevents cold-start SIGABRT in utmctl).
+    try? await Task.sleep(for: .seconds(2.5))
   }
 
   fileprivate func prepareManagedNetworkTransport(
@@ -1103,6 +1107,7 @@ extension UnifiedRuntimeOrchestrator {
       guard result.exitCode == 0 else {
         throw UnifiedOrchestrationError.commandFailed("容器引擎未能登记所选容器，网络配置尚未修改，Windows 未启动。")
       }
+      await waitForFreshHelperScriptingBridge(helper)
       try await verifyContainerStopped(helper: helper, dispatcher: dispatcher)
       await appShellSessionBridge.recordHelperIdentity(await helperIdentityProbe(helper), bindingID: state.id)
     }
