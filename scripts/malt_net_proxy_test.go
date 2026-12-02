@@ -4,7 +4,9 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestParseTCPWScale(t *testing.T) {
@@ -77,5 +79,96 @@ func TestBuildTCPEtherFrameWithOptions(t *testing.T) {
 	// Verify L4 checksum validates to 0
 	if csum := l4Checksum(gwIP, guestIP, 6, tcpHdr); csum != 0 {
 		t.Fatalf("TCP checksum invalid: got 0x%04x, want 0", csum)
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) Len() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Len()
+}
+
+func (s *syncBuffer) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := make([]byte, s.buf.Len())
+	copy(cp, s.buf.Bytes())
+	return cp
+}
+
+func TestPriorityLanePreemptsBulkTCP(t *testing.T) {
+	st := &proxyState{
+		hiTxCh: make(chan []byte, 16),
+		txCh:   make(chan []byte, 16),
+		doneCh: make(chan struct{}),
+	}
+
+	bulkFrame := bytes.Repeat([]byte{0xBB}, 120)
+	prioFrame := bytes.Repeat([]byte{0xAA}, 64)
+	for i := 0; i < 4; i++ {
+		st.enqueue(bulkFrame)
+	}
+	for i := 0; i < 3; i++ {
+		st.enqueuePriority(prioFrame)
+	}
+
+	var out syncBuffer
+	done := make(chan struct{})
+	go func() {
+		runTxWriter(st, &out)
+		close(done)
+	}()
+
+	expectedBytes := 3*(4+len(prioFrame)) + 4*(4+len(bulkFrame))
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && out.Len() < expectedBytes {
+		time.Sleep(time.Millisecond)
+	}
+	close(st.doneCh)
+	<-done
+
+	raw := out.Bytes()
+	var markers []byte
+	for off := 0; off+4 <= len(raw); {
+		n := int(binary.BigEndian.Uint32(raw[off : off+4]))
+		off += 4
+		if off+n > len(raw) {
+			t.Fatalf("truncated framed packet: off=%d n=%d total=%d", off, n, len(raw))
+		}
+		markers = append(markers, raw[off])
+		off += n
+	}
+	if len(markers) != 7 {
+		t.Fatalf("expected 7 total frames flushed, got %d", len(markers))
+	}
+	for i := 0; i < 3; i++ {
+		if markers[i] != 0xAA {
+			t.Fatalf("expected priority frame 0xAA at index %d before bulk TCP, got 0x%02x (order=%x)", i, markers[i], markers)
+		}
+	}
+}
+
+func TestEnqueueIgnoresFramesAfterClosed(t *testing.T) {
+	st := &proxyState{
+		hiTxCh: make(chan []byte, 4),
+		txCh:   make(chan []byte, 4),
+		doneCh: make(chan struct{}),
+		closed: 1,
+	}
+	st.enqueuePriority(make([]byte, 64))
+	st.enqueue(make([]byte, 64))
+	if len(st.hiTxCh) != 0 || len(st.txCh) != 0 {
+		t.Fatalf("closed proxyState must drop frames without blocking")
 	}
 }

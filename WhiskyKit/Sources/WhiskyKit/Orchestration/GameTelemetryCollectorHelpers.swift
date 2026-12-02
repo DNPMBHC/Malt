@@ -26,7 +26,6 @@ enum GameTelemetryCollectorHelpers {
             displayPresentMode: context.settings.displayPresentMode.rawValue,
             hvfTSOEnabled: context.settings.enableHVFTSO,
             neptuneProfilerEnabled: context.settings.enableNeptuneProfiler
-                || context.settings.enablePerformanceTelemetryLogging
         )
     }
 

@@ -167,6 +167,7 @@ public actor ManagedUserNetProxyService {
         let stdoutPipe = Pipe()
         process.executableURL = URL(filePath: binaryPath)
         process.arguments = ["-listen", listenTarget]
+        process.qualityOfService = .userInteractive
         process.standardOutput = stdoutPipe
         process.standardError = FileHandle.nullDevice
         try process.run()
@@ -242,7 +243,7 @@ enum ManagedUserNetConfigRewriter {
         var qemu = config["QEMU"] as? [String: Any] ?? [:]
         var args = extractStringArguments(from: qemu)
         let netdevVal = netdevStreamValue(for: socketPath)
-        let devVal = "virtio-net-pci,netdev=net0,mac=\(macAddress),ioeventfd=on"
+        let devVal = "virtio-net-pci,netdev=net0,mac=\(macAddress),ioeventfd=on,rx_queue_size=1024"
         args = removePair(args, flag: "-global", matchPrefix: "virtio-net-pci.rx_queue_size=")
         args = upsertPair(args, flag: "-netdev", value: netdevVal, matchPrefix: "stream,id=net0,")
         args = upsertPair(args, flag: "-device", value: devVal, matchPrefix: "virtio-net-pci,netdev=net0,")

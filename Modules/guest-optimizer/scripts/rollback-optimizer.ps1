@@ -465,6 +465,32 @@ Set-WinDefaultInputMethodOverride -ErrorAction SilentlyContinue
             $mismatches += 'gaming_locale:error'
         }
     }
+
+    # 7. Restore VirtIO-Net (NetKVM) advanced properties
+    if ($null -ne $gs.PSObject.Properties['netkvm_adapter'] -and $null -ne $gs.netkvm_adapter) {
+        try {
+            $nkSnap = $gs.netkvm_adapter
+            $nkName = [string]$nkSnap.adapter_name
+            $nkNic = Get-NetAdapter -Name $nkName -ErrorAction SilentlyContinue
+            if ($null -ne $nkNic -and $null -ne $nkSnap.properties) {
+                $changedBack = 0
+                foreach ($prop in $nkSnap.properties.PSObject.Properties) {
+                    $cur = Get-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword $prop.Name -ErrorAction SilentlyContinue
+                    if ($null -ne $cur -and ([string]$cur.RegistryValue -ne [string]$prop.Value)) {
+                        Set-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword $prop.Name -RegistryValue ([string]$prop.Value) -NoRestart -ErrorAction SilentlyContinue
+                        $changedBack++
+                    }
+                }
+                if ($changedBack -gt 0) {
+                    Restart-NetAdapter -Name $nkNic.Name -Confirm:$false -ErrorAction SilentlyContinue
+                }
+                $restoredGaming.netkvm_adapter = [ordered]@{ adapter = $nkName; restored_count = $changedBack; matched = $true }
+            }
+        } catch {
+            $restoredGaming.netkvm_adapter = [ordered]@{ matched = $false; error = $_.Exception.Message }
+            $mismatches += 'gaming_netkvm_adapter:error'
+        }
+    }
 }
 
 $metricsAfter = Read-GuestMetrics

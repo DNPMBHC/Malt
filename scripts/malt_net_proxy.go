@@ -4,7 +4,23 @@ package main
 
 /*
 #include <pthread/qos.h>
+#include <sys/resource.h>
+#include <mach/mach.h>
+#include <mach/task_policy.h>
+
 static int set_user_interactive_qos(void) {
+    return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+}
+
+static int elevate_process_qos(void) {
+    setpriority(PRIO_DARWIN_PROCESS, 0, 0);
+    struct task_category_policy cat = { .role = TASK_FOREGROUND_APPLICATION };
+    task_policy_set(mach_task_self(), TASK_CATEGORY_POLICY, (task_policy_t)&cat, TASK_CATEGORY_POLICY_COUNT);
+    struct task_qos_policy qos = {
+        .task_latency_qos_tier = LATENCY_QOS_TIER_0,
+        .task_throughput_qos_tier = THROUGHPUT_QOS_TIER_0
+    };
+    task_policy_set(mach_task_self(), TASK_OVERRIDE_QOS_POLICY, (task_policy_t)&qos, TASK_QOS_POLICY_COUNT);
     return pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 */
@@ -109,7 +125,10 @@ type proxyStats struct {
 }
 
 type proxyState struct {
-	txCh       chan []byte
+	hiTxCh     chan []byte // Strict high-priority lane: UDP / ICMP / ARP / DHCP / TCP control
+	txCh       chan []byte // Bulk lane: TCP payload frames with backpressure
+	doneCh     chan struct{}
+	udpMu      sync.RWMutex
 	mu         sync.Mutex
 	udpFlows   map[flowKey]*udpFlow
 	tcpFlows   map[flowKey]*tcpFlow
@@ -165,15 +184,38 @@ func seqLessEq(a, b uint32) bool {
 	return int32(a-b) <= 0
 }
 
+func padEtherFrame(frame []byte) []byte {
+	if len(frame) < 60 {
+		padded := make([]byte, 60)
+		copy(padded, frame)
+		return padded
+	}
+	return frame
+}
+
+// enqueuePriority pushes latency-critical frames (UDP/ICMP/ARP/DHCP/TCP control)
+// onto the dedicated high-priority lane that preempts bulk TCP transfers.
+func (p *proxyState) enqueuePriority(frame []byte) {
+	if atomic.LoadInt32(&p.closed) != 0 {
+		return
+	}
+	frame = padEtherFrame(frame)
+	ch := p.hiTxCh
+	if ch == nil {
+		ch = p.txCh
+	}
+	select {
+	case ch <- frame:
+		atomic.AddUint64(&p.stats.TxFrames, 1)
+	default:
+	}
+}
+
 func (p *proxyState) enqueue(frame []byte) {
 	if atomic.LoadInt32(&p.closed) != 0 {
 		return
 	}
-	if len(frame) < 60 {
-		padded := make([]byte, 60)
-		copy(padded, frame)
-		frame = padded
-	}
+	frame = padEtherFrame(frame)
 	select {
 	case p.txCh <- frame:
 		atomic.AddUint64(&p.stats.TxFrames, 1)
@@ -280,7 +322,7 @@ func (p *proxyState) handleARP(frame []byte) {
 	copy(reply[28:32], gwIP[:])
 	copy(reply[32:38], frame[22:28])
 	copy(reply[38:42], frame[28:32])
-	p.enqueue(reply)
+	p.enqueuePriority(reply)
 }
 
 func (p *proxyState) handleDHCP(guestMAC [6]byte, bootp []byte) {
@@ -349,7 +391,7 @@ func (p *proxyState) handleDHCP(guestMAC [6]byte, bootp []byte) {
 		dstMAC = [6]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
 		dstIP = [4]byte{255, 255, 255, 255}
 	}
-	p.enqueue(p.buildUDPEtherFrame(dstMAC, gwIP, dstIP, 67, 68, resp[:idx]))
+	p.enqueuePriority(p.buildUDPEtherFrame(dstMAC, gwIP, dstIP, 67, 68, resp[:idx]))
 }
 
 func (p *proxyState) handleICMP(frame []byte, ihl int) {
@@ -374,7 +416,7 @@ func (p *proxyState) handleICMP(frame []byte, ihl int) {
 	outICMP[2] = 0
 	outICMP[3] = 0
 	binary.BigEndian.PutUint16(outICMP[2:4], ipChecksum(outICMP))
-	p.enqueue(out)
+	p.enqueuePriority(out)
 }
 
 var upstreamDNSServer = detectUpstreamDNS()
@@ -445,47 +487,58 @@ func (p *proxyState) handleUDP(guestMAC [6]byte, srcIP, dstIP [4]byte, udp []byt
 		return
 	}
 	key := flowKey{srcPort: srcPort, dstIP: dstIP, dstPort: dstPort}
-	p.mu.Lock()
+	p.udpMu.RLock()
 	flow, ok := p.udpFlows[key]
+	p.udpMu.RUnlock()
 	if !ok {
-		raddr, err := net.ResolveUDPAddr("udp4", resolveHostTarget(dstIP, dstPort))
-		if err != nil {
-			p.mu.Unlock()
-			return
-		}
-		conn, err := net.DialUDP("udp4", nil, raddr)
-		if err != nil {
-			p.mu.Unlock()
-			return
-		}
-		_ = conn.SetReadBuffer(4 * 1024 * 1024)
-		_ = conn.SetWriteBuffer(4 * 1024 * 1024)
-		flow = &udpFlow{conn: conn, guestMAC: guestMAC, lastSeen: time.Now().UnixNano()}
-		p.udpFlows[key] = flow
-		go func(k flowKey, f *udpFlow, origDstIP, origSrcIP [4]byte) {
-			runtime.LockOSThread()
-			C.set_user_interactive_qos()
-			buf := make([]byte, 4096)
-			for {
-				_ = f.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-				n, err := f.conn.Read(buf)
-				if err != nil {
-					p.mu.Lock()
-					if cur, exists := p.udpFlows[k]; exists && cur == f {
-						delete(p.udpFlows, k)
-					}
-					p.mu.Unlock()
-					_ = f.conn.Close()
-					return
-				}
-				atomic.StoreInt64(&f.lastSeen, time.Now().UnixNano())
-				atomic.AddUint64(&p.stats.UDPRet, 1)
-				p.enqueue(p.buildUDPEtherFrame(f.guestMAC, origDstIP, origSrcIP, k.dstPort, k.srcPort, buf[:n]))
+		p.udpMu.Lock()
+		flow, ok = p.udpFlows[key]
+		if !ok {
+			raddr, err := net.ResolveUDPAddr("udp4", resolveHostTarget(dstIP, dstPort))
+			if err != nil {
+				p.udpMu.Unlock()
+				return
 			}
-		}(key, flow, dstIP, srcIP)
+			conn, err := net.DialUDP("udp4", nil, raddr)
+			if err != nil {
+				p.udpMu.Unlock()
+				return
+			}
+			_ = conn.SetReadBuffer(4 * 1024 * 1024)
+			_ = conn.SetWriteBuffer(4 * 1024 * 1024)
+			flow = &udpFlow{conn: conn, guestMAC: guestMAC, lastSeen: time.Now().UnixNano()}
+			p.udpFlows[key] = flow
+			go func(k flowKey, f *udpFlow, origDstIP, origSrcIP [4]byte) {
+				runtime.LockOSThread()
+				C.set_user_interactive_qos()
+				buf := make([]byte, 4096)
+				lastDeadline := time.Now()
+				_ = f.conn.SetReadDeadline(lastDeadline.Add(60 * time.Second))
+				for {
+					now := time.Now()
+					if now.Sub(lastDeadline) >= 5*time.Second {
+						lastDeadline = now
+						_ = f.conn.SetReadDeadline(now.Add(60 * time.Second))
+					}
+					n, err := f.conn.Read(buf)
+					if err != nil {
+						p.udpMu.Lock()
+						if cur, exists := p.udpFlows[k]; exists && cur == f {
+							delete(p.udpFlows, k)
+						}
+						p.udpMu.Unlock()
+						_ = f.conn.Close()
+						return
+					}
+					atomic.StoreInt64(&f.lastSeen, now.UnixNano())
+					atomic.AddUint64(&p.stats.UDPRet, 1)
+					p.enqueuePriority(p.buildUDPEtherFrame(f.guestMAC, origDstIP, origSrcIP, k.dstPort, k.srcPort, buf[:n]))
+				}
+			}(key, flow, dstIP, srcIP)
+		}
+		p.udpMu.Unlock()
 	}
 	atomic.StoreInt64(&flow.lastSeen, time.Now().UnixNano())
-	p.mu.Unlock()
 	if _, err := flow.conn.Write(payload); err == nil {
 		atomic.AddUint64(&p.stats.UDPFwd, 1)
 	}
@@ -548,7 +601,7 @@ func (p *proxyState) closeTCPFlow(f *tcpFlow, sendRST bool) {
 	})
 
 	if sendRST {
-		p.enqueue(p.buildTCPEtherFrame(f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort, seq, ack, tcpFlagRST|tcpFlagACK, 0, nil, nil))
+		p.enqueuePriority(p.buildTCPEtherFrame(f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort, seq, ack, tcpFlagRST|tcpFlagACK, 0, nil, nil))
 	}
 	if conn != nil {
 		_ = conn.Close()
@@ -686,6 +739,10 @@ func (p *proxyState) tcpHostReader(f *tcpFlow) {
 							sentAt:  time.Now(),
 						})
 						f.mu.Unlock()
+						// Yield briefly when bulk TX queue is deep so TCP flood never bloats 128-tick UDP latency.
+						for len(p.txCh) >= 128 && atomic.LoadInt32(&p.closed) == 0 {
+							time.Sleep(500 * time.Microsecond)
+						}
 						atomic.AddUint64(&p.stats.TCPHostToGuest, uint64(chunkLen))
 						p.enqueue(p.buildTCPEtherFrame(
 							f.guestMAC, f.dstIP, f.srcIP, f.key.dstPort, f.key.srcPort,
@@ -767,7 +824,7 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 			if existing.state == tcpStateSynRcv {
 				if existing.conn != nil {
 					opts := buildSynAckOptions(existing.wscaleEnabled)
-					p.enqueue(p.buildTCPEtherFrame(
+					p.enqueuePriority(p.buildTCPEtherFrame(
 						guestMAC, dstIP, srcIP, dstPort, srcPort,
 						existing.sndUna, existing.rcvNxt, tcpFlagSYN|tcpFlagACK, 65535, opts, nil,
 					))
@@ -827,7 +884,7 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 			f.mu.Unlock()
 
 			opts := buildSynAckOptions(ws)
-			p.enqueue(p.buildTCPEtherFrame(
+			p.enqueuePriority(p.buildTCPEtherFrame(
 				guestMAC, dstIP, srcIP, dstPort, srcPort,
 				iss, rcv, tcpFlagSYN|tcpFlagACK, 65535, opts, nil,
 			))
@@ -841,7 +898,7 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 	f := p.tcpFlows[key]
 	p.mu.Unlock()
 	if f == nil {
-		p.enqueue(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, ack, seq+uint32(len(payload)), tcpFlagRST|tcpFlagACK, 0, nil, nil))
+		p.enqueuePriority(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, ack, seq+uint32(len(payload)), tcpFlagRST|tcpFlagACK, 0, nil, nil))
 		return
 	}
 
@@ -945,7 +1002,7 @@ func (p *proxyState) handleTCP(guestMAC [6]byte, srcIP, dstIP [4]byte, tcp []byt
 		}()
 	}
 	if sendAck {
-		p.enqueue(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, curSeq, curAck, tcpFlagACK, advWin, nil, nil))
+		p.enqueuePriority(p.buildTCPEtherFrame(guestMAC, dstIP, srcIP, dstPort, srcPort, curSeq, curAck, tcpFlagACK, advWin, nil, nil))
 	}
 	if gotFin && conn != nil {
 		f.writeCloseOnce.Do(func() {
@@ -1000,15 +1057,83 @@ func (p *proxyState) handleFrame(frame []byte) {
 	}
 }
 
+func runTxWriter(st *proxyState, w io.Writer) {
+	// Keep bulk TCP flush slices small (32 KiB) so 128-tick UDP frames preempt immediately.
+	const bulkFlushCap = 32 * 1024
+	const prioFlushCap = 64 * 1024
+	outBuf := make([]byte, 0, prioFlushCap)
+	appendFrame := func(frame []byte) {
+		n := uint32(len(frame))
+		outBuf = append(outBuf, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
+		outBuf = append(outBuf, frame...)
+	}
+	for {
+		outBuf = outBuf[:0]
+		isPriority := false
+		// Strict priority check: always drain hiTxCh before pulling bulk TCP frames.
+		select {
+		case frame := <-st.hiTxCh:
+			appendFrame(frame)
+			isPriority = true
+		default:
+			select {
+			case frame := <-st.hiTxCh:
+				appendFrame(frame)
+				isPriority = true
+			case frame := <-st.txCh:
+				appendFrame(frame)
+			case <-st.doneCh:
+				return
+			}
+		}
+
+		if isPriority {
+			for len(outBuf) < prioFlushCap-2048 {
+				select {
+				case more := <-st.hiTxCh:
+					appendFrame(more)
+				default:
+					goto flushTx
+				}
+			}
+		} else {
+			for len(outBuf) < bulkFlushCap-2048 {
+				// Preempt bulk batching immediately if a high-priority frame arrives.
+				select {
+				case hi := <-st.hiTxCh:
+					appendFrame(hi)
+					goto flushTx
+				default:
+				}
+				select {
+				case more := <-st.txCh:
+					appendFrame(more)
+				default:
+					goto flushTx
+				}
+			}
+		}
+	flushTx:
+		if _, err := w.Write(outBuf); err != nil {
+			return
+		}
+	}
+}
+
 func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 	defer conn.Close()
+	_ = C.elevate_process_qos()
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
-		_ = tc.SetReadBuffer(4 * 1024 * 1024)
-		_ = tc.SetWriteBuffer(4 * 1024 * 1024)
+		_ = tc.SetReadBuffer(2 * 1024 * 1024)
+		// Bound proxy->QEMU socket send buffer to 256 KiB to prevent 4 MiB TCP bufferbloat
+		// from stalling 128-tick UDP frames while keeping 4+ Gbps loopback throughput.
+		_ = tc.SetWriteBuffer(256 * 1024)
 	}
 	st := &proxyState{
-		txCh:     make(chan []byte, 8192),
+		hiTxCh:   make(chan []byte, 4096),
+		txCh:     make(chan []byte, 2048),
+		doneCh:   make(chan struct{}),
 		udpFlows: make(map[flowKey]*udpFlow),
 		tcpFlows: make(map[flowKey]*tcpFlow),
 		stats:    proxyStats{QoSInteractive: qosOK},
@@ -1037,17 +1162,18 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 	defer func() {
 		writeStats()
 		atomic.StoreInt32(&st.closed, 1)
-		close(st.txCh)
-		st.mu.Lock()
+		st.udpMu.Lock()
 		for _, f := range st.udpFlows {
 			_ = f.conn.Close()
 		}
+		st.udpFlows = nil
+		st.udpMu.Unlock()
+		st.mu.Lock()
 		for _, f := range st.tcpFlows {
 			if f.conn != nil {
 				_ = f.conn.Close()
 			}
 		}
-		st.udpFlows = nil
 		st.tcpFlows = nil
 		st.mu.Unlock()
 	}()
@@ -1058,33 +1184,7 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 		defer wg.Done()
 		runtime.LockOSThread()
 		C.set_user_interactive_qos()
-		const txFlushCap = 256 * 1024
-		outBuf := make([]byte, 0, txFlushCap)
-		appendFrame := func(frame []byte) {
-			n := uint32(len(frame))
-			outBuf = append(outBuf, byte(n>>24), byte(n>>16), byte(n>>8), byte(n))
-			outBuf = append(outBuf, frame...)
-		}
-		for frame := range st.txCh {
-			outBuf = outBuf[:0]
-			appendFrame(frame)
-			// Coalesce queued TX frames into a single write syscall
-			for len(outBuf) < txFlushCap-2048 {
-				select {
-				case more, ok := <-st.txCh:
-					if !ok {
-						goto flushTx
-					}
-					appendFrame(more)
-				default:
-					goto flushTx
-				}
-			}
-		flushTx:
-			if _, err := conn.Write(outBuf); err != nil {
-				return
-			}
-		}
+		runTxWriter(st, conn)
 	}()
 
 	stopStats := make(chan struct{})
@@ -1123,6 +1223,8 @@ func serveConn(conn net.Conn, qosOK bool, statsPath string) {
 		}
 		st.handleFrame(frame)
 	}
+	atomic.StoreInt32(&st.closed, 1)
+	close(st.doneCh)
 	wg.Wait()
 }
 
@@ -1135,7 +1237,7 @@ func main() {
 	selfCheck := flag.Bool("self-check", false, "Verify USER_INTERACTIVE QoS and print JSON diagnostics")
 	flag.Parse()
 
-	qosOK := (C.set_user_interactive_qos() == 0)
+	qosOK := (C.elevate_process_qos() == 0)
 	if *selfCheck {
 		payload := map[string]any{
 			"passed":             qosOK,
@@ -1151,6 +1253,15 @@ func main() {
 		}
 		os.Exit(0)
 	}
+
+	// Keep process foreground/latency QoS alive against macOS background clamping (PRI=20 -> PRI=37+)
+	go func() {
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for range t.C {
+			_ = C.elevate_process_qos()
+		}
+	}()
 
 	rawListen := strings.TrimSpace(*listenAddr)
 	if strings.TrimSpace(*socketPath) != "" {
@@ -1217,8 +1328,8 @@ func main() {
 			return
 		}
 		if uc, ok := conn.(*net.UnixConn); ok {
-			_ = uc.SetReadBuffer(4 * 1024 * 1024)
-			_ = uc.SetWriteBuffer(4 * 1024 * 1024)
+			_ = uc.SetReadBuffer(2 * 1024 * 1024)
+			_ = uc.SetWriteBuffer(256 * 1024)
 		}
 		go serveConn(conn, qosOK, *statsFile)
 	}

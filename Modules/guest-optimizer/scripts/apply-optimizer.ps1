@@ -278,6 +278,21 @@ function Capture-GamingSessionSnapshot($Profile) {
 "@
     $userLocale = Invoke-InteractiveUserScript -ScriptBody $snapLocaleBody -OutFile $localeOut -TaskName 'WhiskyOpt_SnapLocale'
 
+    # 5. VirtIO-Net (NetKVM) advanced property snapshot for lossless rollback
+    $netkvmSnap = $null
+    try {
+        $nkNic = Get-NetAdapter -ErrorAction SilentlyContinue |
+            Where-Object { $_.InterfaceDescription -match '(?i)VirtIO|Red Hat' } | Select-Object -First 1
+        if ($null -ne $nkNic) {
+            $props = [ordered]@{}
+            foreach ($kw in @('*NdisPoll', 'DoLog', '*RscIPv4', '*RscIPv6')) {
+                $ap = Get-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword $kw -ErrorAction SilentlyContinue
+                if ($null -ne $ap) { $props[$kw] = [string]$ap.RegistryValue }
+            }
+            $netkvmSnap = [ordered]@{ adapter_name = [string]$nkNic.Name; properties = $props }
+        }
+    } catch { }
+
     return [ordered]@{
         update_pause_services = $updSnap
         pagefile = [ordered]@{
@@ -291,6 +306,7 @@ function Capture-GamingSessionSnapshot($Profile) {
             system_locale = $sysLocale
             interactive_user = $userLocale
         }
+        netkvm_adapter = $netkvmSnap
     }
 }
 
@@ -891,6 +907,7 @@ foreach (`$it in `$rawL) {
                 disable_pointer_shadow_and_fade_animations = [bool]$fd.disable_pointer_shadow_and_fade_animations
                 ensure_hd_display_mode = [bool]$fd.ensure_hd_display_mode
                 install_cursor_bridge = [bool]$fd.install_cursor_bridge
+                tune_netkvm_low_latency = [bool]$fd.tune_netkvm_low_latency
             }
         } else {
             $fdResult = [ordered]@{}
@@ -1195,14 +1212,63 @@ $res | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath $outPa
                     $fdResult.winsxs_and_retrim = "error: $($_.Exception.Message)"
                 }
             }
-            # Safe Defender real-time scan exclusion for existing large game directories (keeps Defender active)
+            # VirtIO-Net (NetKVM) low-latency hardware DPC tuning:
+            # *NdisPoll=0 eliminates 5+ second PASSIVE_LEVEL poll starvation under CPU load while
+            # preserving *RscIPv4=1 / *RscIPv6=1 to avoid TCP interrupt-storm packet loss.
+            if ($fd.tune_netkvm_low_latency -eq $true) {
+                try {
+                    $nkNic = Get-NetAdapter -ErrorAction SilentlyContinue |
+                        Where-Object { $_.InterfaceDescription -match '(?i)VirtIO|Red Hat' } | Select-Object -First 1
+                    if ($null -ne $nkNic) {
+                        $desiredNetProps = [ordered]@{
+                            '*NdisPoll' = '0'
+                            'DoLog'     = '0'
+                            '*RscIPv4'  = '1'
+                            '*RscIPv6'  = '1'
+                        }
+                        $changedKeys = @()
+                        foreach ($kv in $desiredNetProps.GetEnumerator()) {
+                            $curProp = Get-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword $kv.Key -ErrorAction SilentlyContinue
+                            if ($null -ne $curProp -and ([string]$curProp.RegistryValue -ne $kv.Value)) {
+                                Set-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword $kv.Key -RegistryValue $kv.Value -NoRestart -ErrorAction SilentlyContinue
+                                $changedKeys += $kv.Key
+                            }
+                        }
+                        if ($changedKeys.Count -gt 0) {
+                            Restart-NetAdapter -Name $nkNic.Name -Confirm:$false -ErrorAction SilentlyContinue
+                        }
+                        $fdResult.netkvm_low_latency = [ordered]@{
+                            adapter = [string]$nkNic.Name
+                            changed = $changedKeys
+                            status = if ($changedKeys.Count -gt 0) { 'applied' } else { 'already_optimal' }
+                        }
+                    } else {
+                        $fdResult.netkvm_low_latency = [ordered]@{ status = 'adapter_not_found' }
+                    }
+                } catch {
+                    $fdResult.netkvm_low_latency = [ordered]@{ status = 'error'; message = $_.Exception.Message }
+                }
+            }
+            # Safe Defender real-time scan exclusion for existing game & shader cache directories (keeps Defender active)
             try {
-                $gameDirs = @('F:\VALORANT_CN', 'C:\Riot Games', 'F:\WeGameApps', 'D:\VALORANT_CN') |
-                    Where-Object { Test-Path -LiteralPath $_ }
+                $baseDirs = @(
+                    'F:\VALORANT_CN', 'F:\ACLOS', 'C:\Riot Games', 'F:\WeGameApps', 'D:\VALORANT_CN',
+                    'C:\ProgramData\Tencent', 'C:\ProgramData\AntiCheatExpert'
+                )
+                $userCacheDirs = @(
+                    Get-ChildItem -Path (Join-Path $env:SystemDrive 'Users') -Directory -ErrorAction SilentlyContinue |
+                        ForEach-Object { Join-Path $_.FullName 'AppData\Local\VALORANT' }
+                )
+                $gameDirs = @($baseDirs + $userCacheDirs) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -Unique
                 foreach ($gDir in $gameDirs) {
                     Add-MpPreference -ExclusionPath $gDir -ErrorAction SilentlyContinue
                 }
+                $gameProcs = @('VALORANT-Win64-Shipping.exe', 'aclos-launcher.exe', 'AclosGameProxy.exe')
+                foreach ($gProc in $gameProcs) {
+                    Add-MpPreference -ExclusionProcess $gProc -ErrorAction SilentlyContinue
+                }
                 $fdResult.defender_game_exclusions = @($gameDirs)
+                $fdResult.defender_process_exclusions = @($gameProcs)
             } catch { }
             $gamingChanges.footprint_and_display_controls = [ordered]@{
                 status = 'applied'

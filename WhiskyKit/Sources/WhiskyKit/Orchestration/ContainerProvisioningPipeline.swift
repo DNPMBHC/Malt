@@ -36,6 +36,7 @@ struct ContainerGraphicsNetworkProbe: Decodable, Sendable {
     let driverName: String
     let overlayDisabled, userTransparencyDisabled, fseDisabled: Bool?
     let cursorBridgeInstalled, cursorBridgeRunning: Bool?
+    let netkvmNdisPollDisabled: Bool?
 }
 
 struct ContainerProvisioningCheckpoint: Codable, Equatable, Sendable {

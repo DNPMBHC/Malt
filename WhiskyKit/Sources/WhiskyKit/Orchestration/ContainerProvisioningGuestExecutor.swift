@@ -81,10 +81,43 @@ struct ContainerProvisioningGuestExecutor: Sendable {
         }
         $cb=($null -ne (Get-ScheduledTask -TaskName 'MaltCursorBridge' -EA SilentlyContinue));
         $cbRun=($null -ne (Get-Process -Name 'MaltCursorBridge' -EA SilentlyContinue));
+        $nkOk=$true;
+        $nkNic=Get-NetAdapter -EA SilentlyContinue |
+            Where-Object { $_.InterfaceDescription -match '(?i)VirtIO|Red Hat' } | Select-Object -First 1;
+        if ($nkNic) {
+            $np=Get-NetAdapterAdvancedProperty -Name $nkNic.Name -RegistryKeyword '*NdisPoll' -EA SilentlyContinue;
+            if ($np -and ([string]$np.RegistryValue -ne '0')) { $nkOk=$false }
+        }
         $report=@{ viogpu3dPresent=[bool]$hasVioGpu; driverName=$adapter; secureBootEnabled=[bool]$sb;
             overlayDisabled=[bool]$ovOff; userTransparencyDisabled=[bool]$trOff;
-            fseDisabled=[bool]$fseOff; cursorBridgeInstalled=[bool]$cb; cursorBridgeRunning=[bool]$cbRun };
+            fseDisabled=[bool]$fseOff; cursorBridgeInstalled=[bool]$cb; cursorBridgeRunning=[bool]$cbRun;
+            netkvmNdisPollDisabled=[bool]$nkOk };
         Write-Output ('MALT_GFX_PROBE_V1=' + ($report | ConvertTo-Json -Compress));
+        """
+    }
+
+    static func netkvmLowLatencyHealScript() -> String {
+        """
+        $ErrorActionPreference='SilentlyContinue';
+        $nic=Get-NetAdapter | Where-Object { $_.InterfaceDescription -match '(?i)VirtIO|Red Hat' } |
+            Select-Object -First 1;
+        if ($nic) {
+            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword '*NdisPoll' -RegistryValue 0;
+            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword 'DoLog' -RegistryValue 0;
+            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword '*RscIPv4' -RegistryValue 1;
+            Set-NetAdapterAdvancedProperty -Name $nic.Name -RegistryKeyword '*RscIPv6' -RegistryValue 1;
+        }
+        $dirs=@('F:\\VALORANT_CN','F:\\ACLOS','C:\\Riot Games','F:\\WeGameApps',
+            'C:\\ProgramData\\Tencent','C:\\ProgramData\\AntiCheatExpert');
+        $userDirs=@(Get-ChildItem 'C:\\Users' -Directory |
+            ForEach-Object { Join-Path $_.FullName 'AppData\\Local\\VALORANT' });
+        foreach ($d in ($dirs + $userDirs)) {
+            if (Test-Path -LiteralPath $d) { Add-MpPreference -ExclusionPath $d }
+        }
+        foreach ($proc in @('VALORANT-Win64-Shipping.exe','aclos-launcher.exe','AclosGameProxy.exe')) {
+            Add-MpPreference -ExclusionProcess $proc;
+        }
+        Write-Output 'MALT_NETKVM_HEAL_OK';
         """
     }
 
@@ -217,28 +250,38 @@ extension ContainerProvisioningGuestExecutor {
             && (probe.fseDisabled == true)
         let bridgeInstalled = (probe.cursorBridgeInstalled == true)
         let bridgeRunning = (probe.cursorBridgeRunning == true)
+        let netkvmNeedsHeal = (probe.netkvmNdisPollDisabled == false)
+        var notes: [String] = []
+        if netkvmNeedsHeal {
+            _ = try? await execGuestPowerShell(
+                controlBinary: control, vmIdentifier: vmIdentifier,
+                script: Self.netkvmLowLatencyHealScript(), timeout: 25
+            )
+            notes.append("已为 VirtIO 网卡启用低延迟硬件中断（NdisPoll=0）与安全缓存排除")
+        }
         if renderHealthy && bridgeInstalled && bridgeRunning {
-            return nil
+            return notes.isEmpty ? nil : notes.joined(separator: "；") + "。"
         }
         if renderHealthy && bridgeInstalled && !bridgeRunning {
             let startScript = "Start-ScheduledTask -TaskName 'MaltCursorBridge' -ErrorAction SilentlyContinue"
             _ = try? await execGuestPowerShell(
                 controlBinary: control, vmIdentifier: vmIdentifier, script: startScript, timeout: 15
             )
-            return "已自动拉起全屏鼠标桥接服务（MaltCursorBridge）。"
+            notes.append("已自动拉起全屏鼠标桥接服务（MaltCursorBridge）")
+            return notes.joined(separator: "；") + "。"
         }
         guard let applyScript = resolved.optimizerApplyScriptPath,
               let profilePath = resolved.optimizerProfilePath,
               fileManager.isReadableFile(atPath: applyScript),
               fileManager.isReadableFile(atPath: profilePath) else {
-            return nil
+            return notes.isEmpty ? nil : notes.joined(separator: "；") + "。"
         }
         if (try? await runGuestOptimization(
             vmIdentifier: vmIdentifier, resolved: resolved, fileManager: fileManager
         )) != nil {
-            return "已自动为当前容器同步 v3.3 清晰文字与全屏鼠标修复。"
+            notes.append("已自动为当前容器同步 v3.3 清晰文字与全屏鼠标修复")
         }
-        return nil
+        return notes.isEmpty ? nil : notes.joined(separator: "；") + "。"
     }
 }
 

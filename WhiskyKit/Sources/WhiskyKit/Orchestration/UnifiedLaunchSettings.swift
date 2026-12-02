@@ -228,7 +228,7 @@ public struct UnifiedLaunchSettings: Equatable, Sendable {
             "UTM_QCOW2_L2_CACHE": "1",
             "UTM_PER_DISK_IOTHREAD": "1"
         ]
-        if enableNeptuneProfiler || enablePerformanceTelemetryLogging {
+        if enableNeptuneProfiler {
             env["UTM_NPT_PROFILE_PERIOD_MS"] = "5000"
             env["UTM_NEPTUNE_PROFILE_LOG"] = GameTelemetryCollector
                 .neptuneProfileLogURL()

@@ -14,7 +14,11 @@ final class ContainerLaunchSelfHealTests: XCTestCase {
         return control
     }
 
-    private func makeProbeJSON(overlayDisabled: Bool, bridgeRunning: Bool) -> String {
+    private func makeProbeJSON(
+        overlayDisabled: Bool,
+        bridgeRunning: Bool,
+        netkvmNdisPollDisabled: Bool = true
+    ) -> String {
         let parts = [
             "\"viogpu3dPresent\":true",
             "\"driverName\":\"VirtIO GPU 3D\"",
@@ -23,7 +27,8 @@ final class ContainerLaunchSelfHealTests: XCTestCase {
             "\"userTransparencyDisabled\":true",
             "\"fseDisabled\":true",
             "\"cursorBridgeInstalled\":true",
-            "\"cursorBridgeRunning\":\(bridgeRunning)"
+            "\"cursorBridgeRunning\":\(bridgeRunning)",
+            "\"netkvmNdisPollDisabled\":\(netkvmNdisPollDisabled)"
         ]
         return "MALT_GFX_PROBE_V1={" + parts.joined(separator: ",") + "}"
     }
@@ -96,6 +101,45 @@ final class ContainerLaunchSelfHealTests: XCTestCase {
         )
         XCTAssertNotNil(message)
         XCTAssertTrue(message?.contains("MaltCursorBridge") == true)
+    }
+
+    func testLaunchSelfHealDisablesNetKVMNdisPollWhenEnabled() async throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "malt-sh-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let control = try makeDummyControlBinary(in: dir)
+        let probe = makeProbeJSON(overlayDisabled: true, bridgeRunning: true, netkvmNdisPollDisabled: false)
+
+        let counter = SelfHealCallCounter()
+        let executor = ContainerProvisioningGuestExecutor(
+            configuration: UnifiedOrchestratorConfiguration(containerControlBinaryURL: control),
+            commandRunner: { _, args, _ in
+                if counter.next() == 1 {
+                    return OrchestratorCommandResult(exitCode: 0, stdout: probe, stderr: "")
+                }
+                if let idx = args.firstIndex(of: "-EncodedCommand"), idx + 1 < args.count,
+                   let data = Data(base64Encoded: args[idx + 1]),
+                   let script = String(data: data, encoding: .utf16LittleEndian) {
+                    XCTAssertTrue(script.contains("'*NdisPoll' -RegistryValue 0"))
+                    XCTAssertTrue(script.contains("'DoLog' -RegistryValue 0"))
+                    XCTAssertTrue(script.contains("'*RscIPv4' -RegistryValue 1"))
+                }
+                return OrchestratorCommandResult(exitCode: 0, stdout: "MALT_NETKVM_HEAL_OK", stderr: "")
+            },
+            vmnetStatusProvider: {
+                NativeVMNetStatus(
+                    daemonInstalled: false, socketActive: false, socketPath: nil, activeMode: .notVerified
+                )
+            },
+            shaderCacheOverrideURL: nil,
+            guestReadinessVerifier: { _, _ in }
+        )
+        let message = await executor.ensureDisplayAndCursorHealthOnLaunch(
+            vmIdentifier: UUID().uuidString, resolved: emptyResolvedPaths(), fileManager: .default
+        )
+        XCTAssertNotNil(message)
+        XCTAssertTrue(message?.contains("NdisPoll=0") == true)
+        XCTAssertEqual(counter.next(), 3)
     }
 }
 

@@ -235,6 +235,7 @@ class GuestOptimizerProfileTests(unittest.TestCase):
         self.assertTrue(fd["disable_pointer_shadow_and_fade_animations"])
         self.assertTrue(fd["ensure_hd_display_mode"])
         self.assertTrue(fd["install_cursor_bridge"])
+        self.assertTrue(fd["tune_netkvm_low_latency"])
 
         apply_text = APPLY_SCRIPT_PATH.read_text(encoding="utf-8")
         rollback_text = ROLLBACK_SCRIPT_PATH.read_text(encoding="utf-8")
@@ -245,10 +246,18 @@ class GuestOptimizerProfileTests(unittest.TestCase):
             "SPI_SETCURSORSHADOW",
             "EnsureHdDisplayMode",
             "MaltCursorBridge",
+            "*NdisPoll",
+            "DoLog",
+            "*RscIPv4",
+            "*RscIPv6",
+            "ExclusionProcess",
+            "AppData\\Local\\VALORANT",
         ):
             self.assertIn(required, apply_text)
+        self.assertNotIn("disablerealtimemonitoring", apply_text.lower())
         self.assertIn("Get-LoadedRealUserHiveRoots", rollback_text)
         self.assertIn("MaltCursorBridge", rollback_text)
+        self.assertIn("netkvm_adapter", rollback_text)
 
         self.assertTrue(CURSOR_BRIDGE_SCRIPT_PATH.is_file())
         bridge_text = CURSOR_BRIDGE_SCRIPT_PATH.read_text(encoding="utf-8")

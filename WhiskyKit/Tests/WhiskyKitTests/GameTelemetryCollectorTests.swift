@@ -34,6 +34,7 @@ final class GameTelemetryCollectorTests: XCTestCase {
         XCTAssertTrue(resolved.enablePerformanceTelemetryLogging)
         XCTAssertEqual(resolved.containerEnvironment["UTM_METAL_DRAWABLE_COUNT"], "3")
         XCTAssertEqual(resolved.containerEnvironment["UTM_MAX_INFLIGHT_FRAMES"], "3")
+        XCTAssertNil(resolved.containerEnvironment["UTM_NPT_PROFILE_PERIOD_MS"])
     }
 
     func testDistributionComputesPercentiles() {

@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "profile_revision": 6,
+  "profile_revision": 7,
   "profile_version": "3.3",
   "profile_id": "anticheat-minimal-win11-arm64",
   "owner": "@DNPMBHC",
@@ -538,7 +538,8 @@
       "disable_pointer_shadow_and_fade_animations": true,
       "ensure_hd_display_mode": true,
       "install_cursor_bridge": true,
-      "reason": "Remove OneDrive bloat, reclaim 8-12 GiB via hiberfil/WinSxS/CompactOS/ReTrim, apply real-user visual/FSE/overlay fixes to stop hover-only text redraws, set crisp HD resolution, and deploy compliant fullscreen CursorBridge"
+      "tune_netkvm_low_latency": true,
+      "reason": "Remove OneDrive bloat, reclaim 8-12 GiB via hiberfil/WinSxS/CompactOS/ReTrim, apply real-user visual/FSE/overlay fixes to stop hover-only text redraws, set crisp HD resolution, deploy compliant fullscreen CursorBridge, and switch NetKVM to low-latency hardware DPC interrupts (*NdisPoll=0, DoLog=0, preserving RSC)"
     }
   }
 }
