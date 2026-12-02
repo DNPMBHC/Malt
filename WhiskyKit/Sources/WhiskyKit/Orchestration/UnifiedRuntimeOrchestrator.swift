@@ -42,7 +42,7 @@ public struct UnifiedOrchestratorConfiguration: Sendable {
     volumesRootURL: URL = URL(filePath: "/Volumes"),
     wineBinaryURL: URL? = nil,
     wineLibraryFolderURL: URL? = nil,
-    appShellWindowSize: String = "1024x680",
+    appShellWindowSize: String = "1280x800",
     appShellStateDirectory: URL? = nil,
     localVMSearchRoots: [URL]? = nil,
     containerControlBinaryURL: URL? = nil,

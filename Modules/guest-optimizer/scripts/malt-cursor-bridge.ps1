@@ -29,6 +29,7 @@ namespace MaltCursorBridge
         private const uint OPEN_EXISTING = 3u;
         private const uint FILE_ATTRIBUTE_NORMAL = 0x80u;
         private const int CURSOR_SHOWING = 0x00000001;
+        private const int CURSOR_SUPPRESSED = 0x00000002;
         private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
         private const uint MONITOR_DEFAULTTONEAREST = 2u;
         private const int BI_RGB = 0;
@@ -416,7 +417,7 @@ namespace MaltCursorBridge
                     bool fullscreenNeeded = IsFullscreenOverlayNeeded(alwaysOverlay);
                     CURSORINFO ci = new CURSORINFO();
                     ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
-                    bool cursorShowing = GetCursorInfo(ref ci) && ((ci.flags & CURSOR_SHOWING) != 0) && ci.hCursor != IntPtr.Zero;
+                    bool cursorShowing = GetCursorInfo(ref ci) && ((ci.flags & (CURSOR_SHOWING | CURSOR_SUPPRESSED)) != 0) && ci.hCursor != IntPtr.Zero;
 
                     bool ok = true;
                     if (fullscreenNeeded && cursorShowing)

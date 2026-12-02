@@ -1101,6 +1101,19 @@ if ($doUiAnim) {
 }
 if ($doHdDisp) {
     $res.display_mode = [MaltDisplayUiHelper]::EnsureHdDisplayMode()
+    try {
+        $deskKey = 'HKCU:\Control Panel\Desktop'
+        $curLp = (Get-ItemProperty -Path $deskKey -Name 'LogPixels' -ErrorAction SilentlyContinue).LogPixels
+        if ($null -eq $curLp -or [int]$curLp -le 96) {
+            New-ItemProperty -Path $deskKey -Name 'LogPixels' -PropertyType DWord -Value 120 -Force | Out-Null
+            New-ItemProperty -Path $deskKey -Name 'Win8DpiScaling' -PropertyType DWord -Value 1 -Force | Out-Null
+        }
+        New-ItemProperty -Path $deskKey -Name 'FontSmoothing' -PropertyType String -Value '2' -Force | Out-Null
+        New-ItemProperty -Path $deskKey -Name 'FontSmoothingType' -PropertyType DWord -Value 2 -Force | Out-Null
+        New-ItemProperty -Path $deskKey -Name 'FontSmoothingGamma' -PropertyType DWord -Value 1200 -Force | Out-Null
+        New-ItemProperty -Path $deskKey -Name 'FontSmoothingOrientation' -PropertyType DWord -Value 1 -Force | Out-Null
+        $res.dpi_scale = '125pct'
+    } catch { }
 }
 $res | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 -LiteralPath $outPath
 '@
