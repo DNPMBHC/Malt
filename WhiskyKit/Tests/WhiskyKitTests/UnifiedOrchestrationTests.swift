@@ -120,7 +120,7 @@ final class UnifiedOrchestrationTests: XCTestCase {
     XCTAssertEqual(HardwareAutoTuner.safeVCPUOptions(for: p16), [4, 6, 8])
 
     let rec16 = HardwareAutoTuner.recommend(for: p16, benchmarkScore: 72.0, durationSeconds: 11.2)
-    XCTAssertEqual(rec16.recommendedVCPU, 8)
+    XCTAssertEqual(rec16.recommendedVCPU, 4)
     XCTAssertEqual(rec16.recommendedRAMGiB, 10)
     XCTAssertEqual(rec16.recommendedTier, .balanced)
     XCTAssertEqual(rec16.mouseCoalesceMicros, 1500)

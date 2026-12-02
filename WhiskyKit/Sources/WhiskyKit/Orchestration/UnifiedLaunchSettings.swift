@@ -56,8 +56,8 @@ public enum ContainerDisplayPresentMode: String, CaseIterable, Codable, Equatabl
 
     public var displayName: String {
         switch self {
-        case .ringMailbox: return "Ring Mailbox 3槽独立队列（推荐，零撕裂解耦 VSync）"
-        case .immediateZeroCopy: return "Immediate 极限零拷贝（最低延迟，允许轻微撕裂）"
+        case .immediateZeroCopy: return "Immediate 零拷贝直出（推荐，最低延迟与最高 1% Low）"
+        case .ringMailbox: return "Ring Mailbox 3槽独立队列（零撕裂兼容模式）"
         case .legacy: return "Legacy 兼容模式"
         }
     }
@@ -91,7 +91,7 @@ public struct UnifiedLaunchSettings: Equatable, Sendable {
         virtualCPUCount: Int? = nil,
         memoryMiB: Int? = nil,
         graphicsBackend: ContainerGraphicsBackend = .dxmt,
-        displayPresentMode: ContainerDisplayPresentMode = .ringMailbox,
+        displayPresentMode: ContainerDisplayPresentMode = .immediateZeroCopy,
         enableHVFTSO: Bool = false,
         enableNeptuneProfiler: Bool = false,
         enableRawMouseInput: Bool = true
@@ -127,7 +127,7 @@ public struct UnifiedLaunchSettings: Equatable, Sendable {
         let backend = defaults.string(forKey: "unifiedContainerGraphicsBackend")
             .flatMap(ContainerGraphicsBackend.init(rawValue:)) ?? .dxmt
         let presentMode = defaults.string(forKey: "unifiedContainerDisplayPresentMode")
-            .flatMap(ContainerDisplayPresentMode.init(rawValue:)) ?? .ringMailbox
+            .flatMap(ContainerDisplayPresentMode.init(rawValue:)) ?? .immediateZeroCopy
         return UnifiedLaunchSettings(
             presetTier: tier,
             enableMouseCoalescing: defaults.object(forKey: "unifiedEnableMouseCoalescing") as? Bool ?? true,

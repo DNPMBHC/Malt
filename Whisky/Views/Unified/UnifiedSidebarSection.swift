@@ -275,7 +275,7 @@ final class UnifiedPreferencesModel: ObservableObject {
         graphicsBackendRaw = defaults.string(forKey: "unifiedContainerGraphicsBackend")
             ?? ContainerGraphicsBackend.dxmt.rawValue
         displayPresentModeRaw = defaults.string(forKey: "unifiedContainerDisplayPresentMode")
-            ?? ContainerDisplayPresentMode.ringMailbox.rawValue
+            ?? ContainerDisplayPresentMode.immediateZeroCopy.rawValue
         enableHVFTSO = defaults.object(forKey: "unifiedEnableHVFTSO") as? Bool ?? false
         enableNeptuneProfiler = defaults.object(forKey: "unifiedEnableNeptuneProfiler") as? Bool ?? false
         enableRawMouseInput = defaults.object(forKey: "unifiedEnableRawMouseInput") as? Bool ?? true

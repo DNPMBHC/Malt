@@ -30,7 +30,7 @@ final class ContainerBootstrapPreflightTests: XCTestCase {
         XCTAssertEqual(HardwareAutoTuner.recommendedMemoryGiB(for: m1Air8), 4)
         let m1Preset = UnifiedLaunchSettings.containerPreset(.balanced, hardware: m1Air8)
         XCTAssertEqual(m1Preset.memoryMiB, 4 * 1024)
-        XCTAssertEqual(m1Preset.virtualCPUCount, 6)
+        XCTAssertEqual(m1Preset.virtualCPUCount, 4)
 
         let m2Base16 = HardwareProfileSnapshot(
             chipName: "Apple M2", totalCores: 8, performanceCores: 4, efficiencyCores: 4,

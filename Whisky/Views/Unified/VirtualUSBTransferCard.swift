@@ -251,7 +251,7 @@ struct ContainerLowLevelEngineSection: View {
             AppAdaptiveRow {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("宿主机 Metal 呈现管线").font(.subheadline)
-                    Text("Ring Mailbox 用独立 Blit 队列 + 3 槽环形缓冲解耦 VSync，零撕裂并快速释放 Guest 渲染围栏。")
+                    Text("推荐 Immediate 零拷贝直出（直接发布 IOSurface，显著提升 1% Low 与降低延迟）；遇画面撕裂可切回 Ring Mailbox。")
                         .font(.caption).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
