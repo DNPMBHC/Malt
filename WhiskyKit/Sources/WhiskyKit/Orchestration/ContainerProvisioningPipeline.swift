@@ -295,14 +295,19 @@ private extension ContainerProvisioningPipeline {
     }
 
     static func mergeHardwareArguments(_ existing: [String], queues: Int) -> [String] {
-        let pairs = [
-            ("-object", "iothread,id=iothread0", "iothread,"),
-            ("-global", "virtio-blk-pci.num-queues=\(queues)", "virtio-blk-pci.num-queues="),
-            ("-global", "virtio-blk-pci.iothread=iothread0", "virtio-blk-pci.iothread=")
-        ]
-        return pairs.reduce(existing) { acc, item in
-            upsertArgumentPair(acc, flag: item.0, value: item.1, matchPrefix: item.2)
+        var cleaned: [String] = []
+        var idx = 0
+        while idx < existing.count {
+            let pair = idx + 1 < existing.count ? (existing[idx], existing[idx + 1]) : ("", "")
+            let isLegacy = pair == ("-object", "iothread,id=iothread0")
+                || pair == ("-global", "virtio-blk-pci.iothread=iothread0")
+            if isLegacy { idx += 2; continue }
+            cleaned.append(existing[idx]); idx += 1
         }
+        return upsertArgumentPair(
+            cleaned, flag: "-global", value: "virtio-blk-pci.num-queues=\(queues)",
+            matchPrefix: "virtio-blk-pci.num-queues="
+        )
     }
 
     static func upsertArgumentPair(_ args: [String], flag: String, value: String, matchPrefix: String) -> [String] {
@@ -311,19 +316,12 @@ private extension ContainerProvisioningPipeline {
         var replaced = false
         while index < args.count {
             if index + 1 < args.count && args[index] == flag && args[index + 1].hasPrefix(matchPrefix) {
-                if !replaced {
-                    output.append(contentsOf: [flag, value])
-                    replaced = true
-                }
-                index += 2
-                continue
+                if !replaced { output.append(contentsOf: [flag, value]); replaced = true }
+                index += 2; continue
             }
-            output.append(args[index])
-            index += 1
+            output.append(args[index]); index += 1
         }
-        if !replaced {
-            output.append(contentsOf: [flag, value])
-        }
+        if !replaced { output.append(contentsOf: [flag, value]) }
         return output
     }
 

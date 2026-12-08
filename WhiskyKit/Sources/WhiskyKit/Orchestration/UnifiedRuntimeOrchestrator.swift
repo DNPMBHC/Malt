@@ -242,7 +242,10 @@ public final class UnifiedRuntimeOrchestrator: ObservableObject, @unchecked Send
     installerURL: URL,
     engineKind: UnifiedEngineKind,
     title: String,
-    settings: UnifiedLaunchSettings? = nil
+    settings: UnifiedLaunchSettings? = nil,
+    targetBottleURL: URL? = nil,
+    autoProvisionRuntime: Bool = false,
+    onRuntimeProgress: (@Sendable (WineRuntimeInstallProgress) -> Void)? = nil
   ) async throws -> UnifiedGameEntry {
     let installerPath = installerURL.path(percentEncoded: false)
     guard fileManager.isReadableFile(atPath: installerPath),
@@ -262,7 +265,13 @@ public final class UnifiedRuntimeOrchestrator: ObservableObject, @unchecked Send
     switch engineKind {
     case .nativeWine:
       entry = try await installViaWine(
-        installerURL: installerURL, title: resolvedTitle, settings: settings)
+        installerURL: installerURL,
+        title: resolvedTitle,
+        settings: settings,
+        explicitBottleURL: targetBottleURL,
+        autoProvisionRuntime: autoProvisionRuntime,
+        onRuntimeProgress: onRuntimeProgress
+      )
     case .antiCheatVM:
       entry = try await installViaAntiCheatVM(
         installerURL: installerURL, title: resolvedTitle, settings: settings)
@@ -275,8 +284,9 @@ public final class UnifiedRuntimeOrchestrator: ObservableObject, @unchecked Send
 
   public func healthStatus() -> [String: Bool] {
     let resolved = resolvedRuntimePaths()
-    let wineBinary = resolvedWineBinaryURL().path(percentEncoded: false)
+    let wineBinary = resolvedWineBinaryURL(for: nil).path(percentEncoded: false)
     let wineReady = fileManager.isExecutableFile(atPath: wineBinary)
+      || WhiskyWineInstaller.isAnySharedRuntimeInstalled(fileManager: fileManager)
     let embeddedHelperReady = resolved.isEmbeddedHelper && resolved.containerHelperBinaryPath != nil
     let utmCustomReady = resolved.containerHelperBinaryPath != nil
     let settingsContractReady = resolved.containerHelperBinaryPath.map(runtimeSettingsCapabilityProbe) ?? false
@@ -544,18 +554,21 @@ public extension UnifiedRuntimeOrchestrator {
     )
   }
 
-  /// Constructs the native WhiskyKit Wine launch environment with DXMT/D3DMetal/DXVK/WINEDLLPATH routing.
+  /// Constructs the native WhiskyKit Wine launch environment with per-volume shared runtime routing.
   func buildWineEnvironment(
     for bottleURL: URL, settings: UnifiedLaunchSettings? = nil
   ) -> [String: String] {
     let bottle = Bottle(bottleUrl: bottleURL, readOnly: true)
-    let libraryFolder =
-      configuration.wineLibraryFolderURL ?? embeddedWineLibraryFolderURL()
-      ?? WhiskyWineInstaller.libraryFolder
+    let libraryFolder = resolvedWineLibraryFolderURL(for: bottleURL)
+    let wineLib = libraryFolder.appending(path: "Wine/lib").path(percentEncoded: false)
+    let wineBin = libraryFolder.appending(path: "Wine/bin").path(percentEncoded: false)
+    let basePath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
     var wineEnv: [String: String] = [
       "WINEPREFIX": bottleURL.path(percentEncoded: false),
       "WINEDEBUG": "fixme-all",
-      "GST_DEBUG": "1"
+      "GST_DEBUG": "1",
+      "DYLD_FALLBACK_LIBRARY_PATH": "\(wineLib):/usr/lib",
+      "PATH": "\(wineBin):\(basePath)"
     ]
     bottle.settings.environmentVariables(
       wineEnv: &wineEnv,
@@ -616,12 +629,191 @@ public extension UnifiedRuntimeOrchestrator {
 }
 
 extension UnifiedRuntimeOrchestrator {
-  fileprivate func resolvedWineBinaryURL() -> URL {
-    if let explicit = configuration.wineBinaryURL { return explicit }
-    if let folder = embeddedWineLibraryFolderURL() {
-      return folder.appending(path: "Wine/bin/wine64")
+  /// One-click CrossOver-style Steam setup: auto-provisions the shared per-volume Wine/DXMT/DXVK runtime if missing,
+  /// downloads Valve's official `SteamSetup.exe`, prepares an isolated Steam Bottle (with D:\ external drive mapping),
+  /// and launches setup (or registers existing steam.exe).
+  @discardableResult
+  public func installOrRegisterSteam(
+    settings: UnifiedLaunchSettings? = nil,
+    targetBottleURL: URL? = nil,
+    onRuntimeProgress: (@Sendable (WineRuntimeInstallProgress) -> Void)? = nil,
+    onDownloadProgress: (@Sendable (WindowsImageDownloadProgress) -> Void)? = nil
+  ) async throws -> UnifiedGameEntry {
+    let bottleURL = targetBottleURL
+      ?? configuration.defaultBottleURL
+      ?? SteamWineBootstrapService.steamBottleURL(
+        libraryStorageURL: libraryStore.storageURL, fileManager: fileManager
+      )
+    try fileManager.createDirectory(at: bottleURL, withIntermediateDirectories: true)
+    try await ensureSharedWineRuntime(for: bottleURL, onRuntimeProgress: onRuntimeProgress)
+
+    let resolvedSettings = settings ?? UnifiedLaunchSettings.load()
+    if let existingSteam = SteamWineBootstrapService.installedSteamExecutableURL(
+      in: bottleURL, fileManager: fileManager
+    ) {
+      SteamWineBootstrapService.configureExternalDriveMapping(for: bottleURL, fileManager: fileManager)
+      let entry = UnifiedGameEntry(
+        name: "Steam",
+        executablePath: existingSteam.path(percentEncoded: false),
+        launchArguments: SteamWineBootstrapService.recommendedSteamArguments,
+        launchWorkingDirectory: existingSteam.deletingLastPathComponent().path(percentEncoded: false),
+        engineKind: .nativeWine,
+        presetTier: .balanced,
+        bottleURL: bottleURL,
+        installationState: .ready
+      )
+      libraryStore.upsert(entry)
+      lastStatusMessage = "已检测到已安装的 Steam，已登记至游戏库可直接启动。"
+      return entry
     }
-    return WhiskyWineInstaller.binFolder.appending(path: "wine64")
+
+    let setupURL = try await SteamWineBootstrapService.downloadOfficialSteamSetup(
+      fileManager: fileManager, onProgress: onDownloadProgress
+    )
+    let entry = try await installViaWine(
+      installerURL: setupURL,
+      title: "Steam",
+      settings: resolvedSettings,
+      explicitBottleURL: bottleURL,
+      autoProvisionRuntime: true,
+      onRuntimeProgress: onRuntimeProgress
+    )
+    libraryStore.upsert(entry)
+    lastStatusMessage = "官方 Steam 安装器已启动，完成安装后即可在游戏库一键启动 Steam。"
+    return entry
+  }
+
+  /// Discovers installed Windows executables inside a native Wine Bottle (e.g. `steam.exe` or game binaries).
+  public func discoverNativeWineExecutables(for entry: UnifiedGameEntry, query: String? = nil) -> [URL] {
+    guard let bottleURL = entry.bottleURL ?? configuration.defaultBottleURL else { return [] }
+    return SteamWineBootstrapService.discoverNativeExecutables(
+      in: bottleURL, query: query ?? entry.name, fileManager: fileManager
+    )
+  }
+
+  /// Completely uninstalls a native Wine Bottle: terminates its wineserver, deletes the entire Bottle directory
+  /// (including drive_c, registry, and per-bottle shader caches) without touching shared `MaltRuntime` kernels,
+  /// and removes all library entries pointing to that Bottle.
+  public func uninstallNativeBottle(at bottleURL: URL) async throws {
+    let target = bottleURL.standardizedFileURL
+    let path = target.path(percentEncoded: false)
+    guard fileManager.fileExists(atPath: path) else {
+      removeLibraryEntries(matchingBottleURL: target)
+      return
+    }
+    let hasDriveC = fileManager.fileExists(atPath: target.appending(path: "drive_c").path(percentEncoded: false))
+    let hasMeta = fileManager.fileExists(atPath: target.appending(path: "Metadata.plist").path(percentEncoded: false))
+    let isSharedRuntime = path.contains("/MaltRuntime") || target.lastPathComponent == "Libraries"
+    let isValidBottle = hasDriveC || hasMeta
+    guard isValidBottle, !isSharedRuntime else {
+      throw UnifiedOrchestrationError.backendUnavailable("安全拦截：目标路径不是可卸载的原生转译容器目录。")
+    }
+
+    // 1. Gracefully kill any running Wine processes inside this Bottle
+    let libFolder = resolvedWineLibraryFolderURL(for: target)
+    let wineserver = libFolder.appending(path: "Wine/bin/wineserver").path(percentEncoded: false)
+    if fileManager.isExecutableFile(atPath: wineserver) {
+      let wineLib = libFolder.appending(path: "Wine/lib").path(percentEncoded: false)
+      _ = try? await commandRunner(
+        wineserver,
+        ["-k"],
+        [
+          "WINEPREFIX": path,
+          "DYLD_FALLBACK_LIBRARY_PATH": "\(wineLib):/usr/lib",
+          "__DEMOAPP_TIMEOUT_SECONDS": "15"
+        ]
+      )
+      try? await Task.sleep(nanoseconds: 500_000_000)
+    }
+
+    // 2. Remove the Bottle directory (removeItem removes symlinks like dosdevices/d: without deleting targets)
+    try fileManager.removeItem(at: target)
+
+    // 3. Clean up all library entries bound to this Bottle
+    removeLibraryEntries(matchingBottleURL: target)
+    lastStatusMessage = "已完全卸载原生转译容器「\(target.lastPathComponent)」并清理关联游戏条目。"
+  }
+
+  /// Removes a game entry from the library, optionally performing a full container uninstall for native Wine.
+  public func removeGameEntry(_ entry: UnifiedGameEntry, deleteContainer: Bool) async throws {
+    if deleteContainer, entry.engineKind == .nativeWine, let bottleURL = entry.bottleURL {
+      try await uninstallNativeBottle(at: bottleURL)
+    } else {
+      libraryStore.remove(id: entry.id)
+    }
+  }
+
+  private func removeLibraryEntries(matchingBottleURL bottleURL: URL) {
+    let targetPath = bottleURL.standardizedFileURL.path(percentEncoded: false)
+    for entry in libraryStore.entries
+    where entry.bottleURL?.standardizedFileURL.path(percentEncoded: false) == targetPath {
+      libraryStore.remove(id: entry.id)
+    }
+  }
+
+  /// Resolves the shared `Libraries` folder for a bottle (same-volume shared runtime first, then installed fallback).
+  fileprivate func resolvedWineLibraryFolderURL(for bottleURL: URL?) -> URL {
+    if let explicit = configuration.wineLibraryFolderURL { return explicit }
+    if let embedded = embeddedWineLibraryFolderURL() { return embedded }
+    return WhiskyWineInstaller.resolveLibraryFolder(forBottleURL: bottleURL, fileManager: fileManager)
+  }
+
+  fileprivate func resolvedWineBinaryURL(for bottleURL: URL? = nil) -> URL {
+    if let explicit = configuration.wineBinaryURL { return explicit }
+    return resolvedWineLibraryFolderURL(for: bottleURL).appending(path: "Wine/bin/wine64")
+  }
+
+  /// Ensures a shared per-volume Wine + DXMT + DXVK runtime exists using safe one-way fallback:
+  /// same-volume preferred, external->internal always allowed, internal->external only when internal lacks space.
+  fileprivate func ensureSharedWineRuntime(
+    for bottleURL: URL,
+    onRuntimeProgress: (@Sendable (WineRuntimeInstallProgress) -> Void)?
+  ) async throws {
+    try WhiskyWineInstaller.validateWineStorageVolume(at: bottleURL, fileManager: fileManager)
+    if configuration.wineBinaryURL != nil || embeddedWineLibraryFolderURL() != nil {
+      try validateWineRuntime(binaryPath: resolvedWineBinaryURL(for: bottleURL).path(percentEncoded: false))
+      return
+    }
+    let sameVolumeRoot = WhiskyWineInstaller.sharedRuntimeRoot(forBottleURL: bottleURL)
+    if WhiskyWineInstaller.isRuntimeInstalled(atApplicationFolder: sameVolumeRoot, fileManager: fileManager),
+       await isWineServerRunnable(atApplicationFolder: sameVolumeRoot) {
+      return
+    }
+    let isExternalBottle = WhiskyWineInstaller.externalVolumeRoot(for: bottleURL) != nil
+    let targetRoot: URL
+    if let free = WhiskyWineInstaller.availableCapacityBytes(for: sameVolumeRoot, fileManager: fileManager),
+       free >= WineRuntimeDownloadService.minimumRequiredFreeBytes {
+      targetRoot = sameVolumeRoot
+    } else if isExternalBottle,
+              WhiskyWineInstaller.isRuntimeInstalled(
+                atApplicationFolder: WhiskyWineInstaller.defaultApplicationFolder, fileManager: fileManager
+              ) {
+      // Safe one-way fallback: external bottle reuses faster internal NVMe runtime.
+      return
+    } else if !isExternalBottle,
+              !WhiskyWineInstaller.hasSpaceForInternalRuntime(fileManager: fileManager),
+              WhiskyWineInstaller.isAnySharedRuntimeInstalled(fileManager: fileManager) {
+      lastStatusMessage = "内置硬盘空间不足，当前容器应急共用外置盘内核（运行期间请勿拔出外置盘）。"
+      return
+    } else {
+      targetRoot = WineRuntimeDownloadService.recommendedRuntimeRoot(fileManager: fileManager)
+    }
+
+    try WhiskyWineInstaller.validateWineStorageVolume(at: targetRoot, fileManager: fileManager)
+    let downloader = WineRuntimeDownloadService(fileManager: fileManager, commandRunner: commandRunner)
+    let cancellable = downloader.$progress.sink { progress in
+      if let progress { onRuntimeProgress?(progress) }
+    }
+    defer { cancellable.cancel() }
+    try await downloader.installAllComponents(targetApplicationFolder: targetRoot)
+  }
+
+  private func isWineServerRunnable(atApplicationFolder appFolder: URL) async -> Bool {
+    let srv = appFolder.appending(path: "Libraries/Wine/bin/wineserver").path(percentEncoded: false)
+    guard fileManager.isExecutableFile(atPath: srv) else { return false }
+    let lib = appFolder.appending(path: "Libraries/Wine/lib").path(percentEncoded: false)
+    let env = ["DYLD_FALLBACK_LIBRARY_PATH": "\(lib):/usr/lib", "__DEMOAPP_TIMEOUT_SECONDS": "10"]
+    return (try? await commandRunner(srv, ["--version"], env))?.exitCode == 0
   }
 
   fileprivate func embeddedWineLibraryFolderURL() -> URL? {
@@ -640,15 +832,37 @@ extension UnifiedRuntimeOrchestrator {
     guard fileManager.fileExists(atPath: entry.executablePath) else {
       throw UnifiedOrchestrationError.missingExecutable(entry.executablePath)
     }
-    let wineBinary = resolvedWineBinaryURL().path(percentEncoded: false)
+    let wineBinary = resolvedWineBinaryURL(for: bottleURL).path(percentEncoded: false)
     try validateWineRuntime(binaryPath: wineBinary)
     guard fileManager.fileExists(atPath: bottleURL.path(percentEncoded: false)) else {
       throw UnifiedOrchestrationError.backendUnavailable("游戏运行环境已移动或不可访问，请重新选择运行环境。")
     }
-    let environment = buildWineEnvironment(for: bottleURL, settings: settings)
+    let libraryFolder = resolvedWineLibraryFolderURL(for: bottleURL)
+    if WhiskyWineInstaller.isUsingExternalRuntimeFallback(
+      forBottleURL: bottleURL, resolvedLibraryFolder: libraryFolder
+    ) {
+      lastStatusMessage = "当前内置盘容器正在应急共用外置盘内核，游戏运行期间请勿拔出外置盘。"
+    }
+    SteamWineBootstrapService.configureExternalDriveMapping(for: bottleURL, fileManager: fileManager)
+    SteamWineBootstrapService.syncGraphicsBackendDLLs(
+      for: bottleURL, libraryFolder: libraryFolder, fileManager: fileManager
+    )
+    var environment = buildWineEnvironment(for: bottleURL, settings: settings)
+    let isSteam = URL(filePath: entry.executablePath).lastPathComponent.lowercased() == "steam.exe"
+    if isSteam {
+      for (key, value) in SteamWineBootstrapService.recommendedSteamEnvironment where environment[key] == nil {
+        environment[key] = value
+      }
+    }
+    var launchArgs = ["start", "/unix", entry.executablePath]
+    if let rawArgs = entry.launchArguments?.trimmingCharacters(in: .whitespacesAndNewlines), !rawArgs.isEmpty {
+      launchArgs.append(contentsOf: rawArgs.split(separator: " ").map(String.init))
+    } else if isSteam {
+      launchArgs.append(SteamWineBootstrapService.recommendedSteamArguments)
+    }
     let result = try await commandRunner(
       wineBinary,
-      ["start", "/unix", entry.executablePath],
+      launchArgs,
       environment
     )
     guard result.exitCode == 0 else {
@@ -699,16 +913,50 @@ extension UnifiedRuntimeOrchestrator {
   }
 
   fileprivate func installViaWine(
-    installerURL: URL, title: String, settings: UnifiedLaunchSettings
+    installerURL: URL,
+    title: String,
+    settings: UnifiedLaunchSettings,
+    explicitBottleURL: URL? = nil,
+    autoProvisionRuntime: Bool = false,
+    onRuntimeProgress: (@Sendable (WineRuntimeInstallProgress) -> Void)? = nil
   ) async throws -> UnifiedGameEntry {
+    let bottleName = SteamWineBootstrapService.sanitizedBottleName(for: title)
+    let defaultStorageRoot = SteamWineBootstrapService.recommendedDefaultStorageLocation(
+      libraryStorageURL: libraryStore.storageURL, fileManager: fileManager
+    ).directoryURL
     let bottleURL =
-      configuration.defaultBottleURL
-      ?? libraryStore.storageURL.deletingLastPathComponent().appending(path: "Bottles/Default")
-    let wineBinary = resolvedWineBinaryURL().path(percentEncoded: false)
+      explicitBottleURL
+      ?? configuration.defaultBottleURL
+      ?? defaultStorageRoot.appending(path: bottleName, directoryHint: .isDirectory)
+    try fileManager.createDirectory(at: bottleURL, withIntermediateDirectories: true)
+
+    if autoProvisionRuntime {
+      try await ensureSharedWineRuntime(for: bottleURL, onRuntimeProgress: onRuntimeProgress)
+    }
+    let wineBinary = resolvedWineBinaryURL(for: bottleURL).path(percentEncoded: false)
     let installerPath = installerURL.path(percentEncoded: false)
     try validateWineRuntime(binaryPath: wineBinary)
-    try fileManager.createDirectory(at: bottleURL, withIntermediateDirectories: true)
-    let environment = buildWineEnvironment(for: bottleURL, settings: settings)
+
+    let libraryFolder = resolvedWineLibraryFolderURL(for: bottleURL)
+    var environment = buildWineEnvironment(for: bottleURL, settings: settings)
+    let isSteam = title.caseInsensitiveCompare("Steam") == .orderedSame
+      || installerURL.lastPathComponent.lowercased().contains("steam")
+    if isSteam {
+      for (key, value) in SteamWineBootstrapService.recommendedSteamEnvironment where environment[key] == nil {
+        environment[key] = value
+      }
+    }
+
+    if !SteamWineBootstrapService.isBottleInitialized(bottleURL, fileManager: fileManager) {
+      await bootstrapNewWineBottle(
+        wineBinary: wineBinary, bottleURL: bottleURL, environment: environment
+      )
+    }
+    SteamWineBootstrapService.configureExternalDriveMapping(for: bottleURL, fileManager: fileManager)
+    SteamWineBootstrapService.syncGraphicsBackendDLLs(
+      for: bottleURL, libraryFolder: libraryFolder, fileManager: fileManager
+    )
+
     let result = try await commandRunner(
       wineBinary,
       ["start", "/unix", installerPath],
@@ -720,11 +968,31 @@ extension UnifiedRuntimeOrchestrator {
     return UnifiedGameEntry(
       name: title,
       executablePath: installerPath,
+      launchArguments: isSteam ? SteamWineBootstrapService.recommendedSteamArguments : nil,
       engineKind: .nativeWine,
       presetTier: .balanced,
       bottleURL: bottleURL,
       installationState: .installerRequested
     )
+  }
+
+  private func bootstrapNewWineBottle(
+    wineBinary: String,
+    bottleURL: URL,
+    environment: [String: String]
+  ) async {
+    var initEnv = environment
+    initEnv["__DEMOAPP_TIMEOUT_SECONDS"] = "90"
+    _ = try? await commandRunner(wineBinary, ["wineboot", "-u"], initEnv)
+
+    let regURL = bottleURL.appending(path: ".malt-cjk-fonts.reg")
+    if (try? SteamWineBootstrapService.cjkFontLinkRegistryContent()
+      .write(to: regURL, atomically: true, encoding: .utf8)) != nil {
+      defer { try? fileManager.removeItem(at: regURL) }
+      _ = try? await commandRunner(
+        wineBinary, ["regedit", "/S", regURL.path(percentEncoded: false)], initEnv
+      )
+    }
   }
 
   fileprivate func installViaAntiCheatVM(
@@ -853,8 +1121,17 @@ extension UnifiedRuntimeOrchestrator {
       verifyStopped: {
         try await self.verifyContainerStopped(helper: helper, dispatcher: dispatcher)
         if let preparedBinding {
-          await self.appShellSessionBridge.recordHelperIdentity(
-            await self.helperIdentityProbe(helper), bindingID: preparedBinding.id)
+          var identity = await self.helperIdentityProbe(helper)
+          if identity == nil {
+            for _ in 0..<20 {
+              try? await Task.sleep(for: .milliseconds(100))
+              if let resolvedId = await self.helperIdentityProbe(helper) {
+                identity = resolvedId
+                break
+              }
+            }
+          }
+          await self.appShellSessionBridge.recordHelperIdentity(identity, bindingID: preparedBinding.id)
         }
         try await self.reloadContainerConfiguration(
           helper: helper, vmIdentifier: dispatcher.vmIdentifier, beforeWrite: true)

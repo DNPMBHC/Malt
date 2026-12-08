@@ -120,6 +120,8 @@ enum WindowsUnattendXMLBuilder {
         $log = 'C:\\ProgramData\\Malt\\bootstrap.log'
         function Log($m) { Add-Content -Path $log -Value ((Get-Date -Format 's') + ' ' + $m) -Encoding UTF8 }
         Log 'bootstrap_start'
+        try { Set-TimeZone -Id 'China Standard Time' -ErrorAction SilentlyContinue } catch { }
+        try { Set-WinHomeLocation -GeoId 45 -ErrorAction SilentlyContinue } catch { }
         $vol = Get-Volume | Where-Object { $_.FileSystemLabel -eq 'MALTBOOT' } | Select-Object -First 1
         if ($vol) {
             $root = $vol.DriveLetter + ':'
@@ -176,16 +178,23 @@ enum WindowsUnattendXMLBuilder {
         """
     }
 
+    /// Microsoft Pinyin (zh-CN) + US English keyboard dual input layout for seamless CJK typing & gaming.
+    static let defaultChineseInputLocale =
+        "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7};0409:00000409"
+
     private static func oobePassXML(config: UnattendedWindowsConfig) -> String {
         let user = xmlEscape(config.username)
         let setupLang = xmlEscape(config.setupUILanguage)
+        let targetLocale = xmlEscape(config.locale)
+        let inputLocale = config.locale.lowercased().hasPrefix("zh-cn")
+            ? xmlEscape(defaultChineseInputLocale) : targetLocale
         let shortCmd = #"cmd.exe /c for %i in (D E F G) do if exist %i:\bootstrap.ps1 "#
             + #"powershell -NoP -EP Bypass -File %i:\bootstrap.ps1"#
         return """
           <settings pass="oobeSystem">
             <component name="Microsoft-Windows-International-Core" \(arm64Attrs)>
-              <InputLocale>\(setupLang)</InputLocale><SystemLocale>\(setupLang)</SystemLocale>
-              <UILanguage>\(setupLang)</UILanguage><UserLocale>\(setupLang)</UserLocale>
+              <InputLocale>\(inputLocale)</InputLocale><SystemLocale>\(targetLocale)</SystemLocale>
+              <UILanguage>\(setupLang)</UILanguage><UserLocale>\(targetLocale)</UserLocale>
             </component>
             <component name="Microsoft-Windows-Shell-Setup" \(arm64Attrs)>
               <OOBE>

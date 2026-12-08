@@ -53,6 +53,15 @@ public struct InstalledGameRegistrationService {
     public func discover(
         for entry: UnifiedGameEntry, query: String? = nil
     ) async throws -> [InstalledGameCandidate] {
+        if entry.engineKind == .nativeWine {
+            guard let bottleURL = entry.bottleURL,
+                  fileManager.fileExists(atPath: bottleURL.path(percentEncoded: false)) else {
+                throw UnifiedOrchestrationError.backendUnavailable("未找到该游戏关联的原生转译容器，请确认外置硬盘已连接。")
+            }
+            return SteamWineBootstrapService.discoverNativeCandidates(
+                in: bottleURL, query: query, fileManager: fileManager
+            )
+        }
         let context = try guestContext(for: entry)
         let terms = try Self.searchTerms(query ?? entry.name)
         let script = Self.discoveryScript(terms: terms, identifier: context.identifier)
@@ -81,6 +90,9 @@ public struct InstalledGameRegistrationService {
     public func register(
         entry: UnifiedGameEntry, candidate: InstalledGameCandidate
     ) async throws -> UnifiedGameEntry {
+        if entry.engineKind == .nativeWine {
+            return try registerNativeWine(entry: entry, candidate: candidate)
+        }
         let context = try guestContext(for: entry)
         try Self.validate(candidate, identifier: context.identifier)
         let previous = libraryStore.entries.first { $0.id == entry.id }
@@ -124,6 +136,24 @@ public struct InstalledGameRegistrationService {
         registered.launchArguments = candidate.arguments.isEmpty ? nil : candidate.arguments
         registered.launchWorkingDirectory = report.workingDirectory
         registered.vmBundlePath = context.bundlePath
+        registered.installationState = .ready
+        try persistVerified(registered)
+        return registered
+    }
+
+    private func registerNativeWine(
+        entry: UnifiedGameEntry, candidate: InstalledGameCandidate
+    ) throws -> UnifiedGameEntry {
+        let exeURL = URL(filePath: candidate.executablePath).standardizedFileURL
+        guard exeURL.pathExtension.lowercased() == "exe",
+              fileManager.fileExists(atPath: exeURL.path(percentEncoded: false)) else {
+            throw UnifiedOrchestrationError.backendUnavailable("所选程序文件不存在，请重新扫描。")
+        }
+        var registered = entry
+        registered.executablePath = exeURL.path(percentEncoded: false)
+        registered.launchArguments = candidate.arguments.isEmpty ? nil : candidate.arguments
+        registered.launchWorkingDirectory = candidate.workingDirectory.isEmpty
+            ? exeURL.deletingLastPathComponent().path(percentEncoded: false) : candidate.workingDirectory
         registered.installationState = .ready
         try persistVerified(registered)
         return registered

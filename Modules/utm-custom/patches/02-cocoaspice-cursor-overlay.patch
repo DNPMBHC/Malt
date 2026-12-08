@@ -1,5 +1,5 @@
 diff --git a/Sources/CocoaSpice/CSCursor.m b/Sources/CocoaSpice/CSCursor.m
-index e1030ab..f46d2db 100644
+index e1030ab..2fc5e57 100644
 --- a/Sources/CocoaSpice/CSCursor.m
 +++ b/Sources/CocoaSpice/CSCursor.m
 @@ -29,6 +29,9 @@ @interface CSCursor ()
@@ -12,7 +12,7 @@ index e1030ab..f46d2db 100644
  @property (nonatomic) CGPoint mouseGuest;
  
  @property (nonatomic, nullable, readwrite) id<MTLTexture> texture;
-@@ -39,6 +42,60 @@ @interface CSCursor ()
+@@ -39,6 +42,72 @@ @interface CSCursor ()
  
  @implementation CSCursor
  
@@ -29,21 +29,28 @@ index e1030ab..f46d2db 100644
 +
 +static void cs_cursor_log_probe(NSString *line)
 +{
-+    NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
-+    NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
-+    if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0 && !cs_cursor_debug_enabled()) {
-+        return;
-+    }
-+    NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-+    NSString *fallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
-+    NSString *primaryPath = logPath.length > 0 ? logPath : fallbackPath;
-+    if (primaryPath.length == 0 || line.length == 0) {
++    static NSString *cachedPrimaryPath = nil;
++    static NSString *cachedFallbackPath = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
++        NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
++        if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0 && !cs_cursor_debug_enabled()) {
++            return;
++        }
++        NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
++        cachedFallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
++        cachedPrimaryPath = logPath.length > 0 ? logPath : cachedFallbackPath;
++    });
++    if (cachedPrimaryPath.length == 0 || line.length == 0) {
 +        return;
 +    }
 +    NSData *payload = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
 +    if (payload.length == 0) {
 +        return;
 +    }
++    NSString *primaryPath = cachedPrimaryPath;
++    NSString *fallbackPath = cachedFallbackPath;
 +    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
 +        FILE *fp = fopen(primaryPath.fileSystemRepresentation, "a");
 +        if (!fp && fallbackPath.length > 0 && ![fallbackPath isEqualToString:primaryPath]) {
@@ -58,8 +65,13 @@ index e1030ab..f46d2db 100644
 +
 +static BOOL cs_keep_cursor_visible_on_inhibit(void)
 +{
-+    const char *flag = getenv("UTM_KEEP_CURSOR_VISIBLE_ON_INHIBIT");
-+    return (flag != NULL && flag[0] != '\0' && flag[0] != '0');
++    static BOOL enabled = NO;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        const char *flag = getenv("UTM_KEEP_CURSOR_VISIBLE_ON_INHIBIT");
++        enabled = (flag != NULL && flag[0] != '\0' && flag[0] != '0');
++    });
++    return enabled;
 +}
 +
 +static BOOL cs_cursor_point_is_valid(CGPoint point, CGSize displaySize)
@@ -73,7 +85,7 @@ index e1030ab..f46d2db 100644
  #pragma mark - Cursor events
  
  static void cs_cursor_invalidate(CSCursor *self)
-@@ -63,13 +120,66 @@ static void cs_cursor_set(SpiceCursorChannel *channel,
+@@ -63,13 +132,66 @@ static void cs_cursor_set(SpiceCursorChannel *channel,
      
      CGPoint hotspot = CGPointMake(cursor_shape->hot_spot_x, cursor_shape->hot_spot_y);
      CGSize newSize = CGSizeMake(cursor_shape->width, cursor_shape->height);
@@ -142,7 +154,7 @@ index e1030ab..f46d2db 100644
      cs_cursor_invalidate(self);
  }
  
-@@ -77,12 +187,16 @@ static void cs_cursor_move(SpiceCursorChannel *channel, gint x, gint y, gpointer
+@@ -77,12 +199,16 @@ static void cs_cursor_move(SpiceCursorChannel *channel, gint x, gint y, gpointer
  {
      CSCursor *self = (__bridge CSCursor *)data;
      
@@ -159,7 +171,7 @@ index e1030ab..f46d2db 100644
      
      cs_cursor_invalidate(self);
  }
-@@ -90,8 +204,12 @@ static void cs_cursor_move(SpiceCursorChannel *channel, gint x, gint y, gpointer
+@@ -90,8 +216,12 @@ static void cs_cursor_move(SpiceCursorChannel *channel, gint x, gint y, gpointer
  static void cs_cursor_hide(SpiceCursorChannel *channel, gpointer data)
  {
      CSCursor *self = (__bridge CSCursor *)data;
@@ -173,7 +185,7 @@ index e1030ab..f46d2db 100644
      cs_cursor_invalidate(self);
  }
  
-@@ -100,6 +218,10 @@ static void cs_cursor_reset(SpiceCursorChannel *channel, gpointer data)
+@@ -100,6 +230,10 @@ static void cs_cursor_reset(SpiceCursorChannel *channel, gpointer data)
      CSCursor *self = (__bridge CSCursor *)data;
      
      SPICE_DEBUG("[CocoaSpice] %s",  __FUNCTION__);
@@ -184,7 +196,7 @@ index e1030ab..f46d2db 100644
      [self destroyCursor];
      cs_cursor_invalidate(self);
  }
-@@ -115,8 +237,18 @@ static void cs_update_mouse_mode(SpiceChannel *channel, gpointer data)
+@@ -115,8 +249,18 @@ static void cs_update_mouse_mode(SpiceChannel *channel, gpointer data)
      SPICE_DEBUG("[CocoaSpice] mouse mode %u", mouse_mode);
      
      if (mouse_mode == SPICE_MOUSE_MODE_SERVER) {
@@ -204,7 +216,7 @@ index e1030ab..f46d2db 100644
  }
  
  #pragma mark - Properties
-@@ -139,7 +271,18 @@ - (void)setSpiceMain:(SpiceMainChannel *)spiceMain {
+@@ -139,7 +283,18 @@ - (void)setSpiceMain:(SpiceMainChannel *)spiceMain {
  
  - (void)setDisplay:(CSDisplay *)display {
      _display = display;
@@ -224,7 +236,7 @@ index e1030ab..f46d2db 100644
  }
  
  - (id<MTLDevice>)device {
-@@ -147,7 +290,13 @@ - (void)setDisplay:(CSDisplay *)display {
+@@ -147,7 +302,13 @@ - (void)setDisplay:(CSDisplay *)display {
  }
  
  - (BOOL)isVisible {
@@ -239,7 +251,7 @@ index e1030ab..f46d2db 100644
  }
  
  - (BOOL)isInverted {
-@@ -268,7 +417,7 @@ - (void)destroyCursor {
+@@ -268,7 +429,7 @@ - (void)destroyCursor {
  
  - (void)drawCursor:(const void *)buffer {
      CGSize cursorSize = self.cursorSize;
@@ -248,7 +260,7 @@ index e1030ab..f46d2db 100644
          return;
      }
      const NSInteger pixelSize = 4;
-@@ -289,4 +438,122 @@ - (void)moveTo:(CGPoint)point {
+@@ -289,4 +450,122 @@ - (void)moveTo:(CGPoint)point {
      }];
  }
  

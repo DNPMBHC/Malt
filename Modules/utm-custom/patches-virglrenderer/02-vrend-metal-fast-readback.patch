@@ -1,0 +1,312 @@
+diff --git a/src/vrend/vrend_metal.h b/src/vrend/vrend_metal.h
+index f56a05e..da35135 100644
+--- a/src/vrend/vrend_metal.h
++++ b/src/vrend/vrend_metal.h
+@@ -43,4 +43,17 @@ MTLTexture_id virgl_metal_retain_texture(MTLTexture_id tex);
+ 
+ void virgl_metal_release_texture(MTLTexture_id tex);
+ 
++/*
++ * Fast Apple Silicon unified-memory readback of a 2D MTLTexture into a
++ * host-accessible linear staging buffer (owned by this module; valid until
++ * the next call on the main thread). Avoids ANGLE glReadPixels CPU untwiddling
++ * and redundant BGRA<->RGBA swizzles.
++ */
++const void *virgl_metal_read_texture(MTLTexture_id tex,
++                                     uint32_t level,
++                                     uint32_t x, uint32_t y,
++                                     uint32_t width, uint32_t height,
++                                     uint32_t bytes_per_pixel,
++                                     uint32_t *out_stride);
++
+ #endif
+diff --git a/src/vrend/vrend_metal.m b/src/vrend/vrend_metal.m
+index 02a0f89..033dad7 100644
+--- a/src/vrend/vrend_metal.m
++++ b/src/vrend/vrend_metal.m
+@@ -198,3 +198,103 @@ void virgl_metal_release_texture(MTLTexture_id tex)
+ 
+    [mtl_texture release];
+ }
++
++static id<MTLCommandQueue> g_readback_queue = nil;
++static id<MTLDevice> g_readback_device = nil;
++static id<MTLBuffer> g_readback_staging = nil;
++static NSUInteger g_readback_staging_size = 0;
++
++static id<MTLCommandQueue> virgl_metal_ensure_queue(id<MTLDevice> device)
++{
++   if (!device)
++      return nil;
++   if (g_readback_device != device) {
++      [g_readback_staging release];
++      g_readback_staging = nil;
++      g_readback_staging_size = 0;
++      [g_readback_queue release];
++      g_readback_queue = [device newCommandQueue];
++      g_readback_device = device;
++   }
++   return g_readback_queue;
++}
++
++const void *virgl_metal_read_texture(MTLTexture_id tex,
++                                     uint32_t level,
++                                     uint32_t x, uint32_t y,
++                                     uint32_t width, uint32_t height,
++                                     uint32_t bytes_per_pixel,
++                                     uint32_t *out_stride)
++{
++   if (!tex || !width || !height || !bytes_per_pixel || !out_stride)
++      return NULL;
++
++   id<MTLTexture> mtl_texture = (id<MTLTexture>)tex;
++   if (mtl_texture.textureType != MTLTextureType2D)
++      return NULL;
++
++   const NSUInteger shifted_w = mtl_texture.width >> level;
++   const NSUInteger shifted_h = mtl_texture.height >> level;
++   const NSUInteger tex_w = shifted_w ? shifted_w : 1;
++   const NSUInteger tex_h = shifted_h ? shifted_h : 1;
++   if ((NSUInteger)x + width > tex_w || (NSUInteger)y + height > tex_h)
++      return NULL;
++
++   /* Fast path A: linear shared-memory backed texture (e.g. Neptune SHM). */
++   if (level == 0 && mtl_texture.buffer != nil &&
++       mtl_texture.storageMode == MTLStorageModeShared) {
++      const uint8_t *base = (const uint8_t *)mtl_texture.buffer.contents;
++      const NSUInteger row_stride = mtl_texture.bufferBytesPerRow;
++      if (base && row_stride >= (NSUInteger)width * bytes_per_pixel) {
++         *out_stride = (uint32_t)row_stride;
++         return base + mtl_texture.bufferOffset +
++                (NSUInteger)y * row_stride + (NSUInteger)x * bytes_per_pixel;
++      }
++   }
++
++   /* Fast path B: synchronous hardware GPU blit into a persistent MTLStorageModeShared buffer. */
++   id<MTLDevice> device = mtl_texture.device;
++   id<MTLCommandQueue> queue = virgl_metal_ensure_queue(device);
++   if (!queue)
++      return NULL;
++
++   const NSUInteger raw_row = (NSUInteger)width * bytes_per_pixel;
++   const NSUInteger aligned_row = (raw_row + 255u) & ~(NSUInteger)255u;
++   const NSUInteger needed = aligned_row * height;
++
++   if (!g_readback_staging || g_readback_staging_size < needed) {
++      [g_readback_staging release];
++      g_readback_staging = [device newBufferWithLength:needed
++                                               options:MTLResourceStorageModeShared |
++                                                       MTLResourceCPUCacheModeDefaultCache];
++      g_readback_staging_size = g_readback_staging ? needed : 0;
++   }
++   if (!g_readback_staging)
++      return NULL;
++
++   @autoreleasepool {
++      id<MTLCommandBuffer> cmd = [queue commandBufferWithUnretainedReferences];
++      if (!cmd)
++         return NULL;
++      id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
++      if (!blit)
++         return NULL;
++      [blit copyFromTexture:mtl_texture
++                sourceSlice:0
++                sourceLevel:level
++               sourceOrigin:MTLOriginMake(x, y, 0)
++                 sourceSize:MTLSizeMake(width, height, 1)
++                   toBuffer:g_readback_staging
++          destinationOffset:0
++     destinationBytesPerRow:aligned_row
++   destinationBytesPerImage:needed];
++      [blit endEncoding];
++      [cmd commit];
++      [cmd waitUntilCompleted];
++      if (cmd.status != MTLCommandBufferStatusCompleted)
++         return NULL;
++   }
++
++   *out_stride = (uint32_t)aligned_row;
++   return g_readback_staging.contents;
++}
+diff --git a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+index 7ea111b..88c1df8 100644
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -8753,6 +8753,33 @@ fail:
+ #endif
+ }
+ 
++static bool vrend_metal_fast_readback_enabled(void)
++{
++   static int cached = -1;
++   if (cached < 0) {
++      const char *env = getenv("MALT_METAL_FAST_READBACK");
++      cached = (!env || env[0] != '0') ? 1 : 0;
++   }
++   return cached != 0;
++}
++
++static bool vrend_metal_format_supported_fast_2d(uint32_t format)
++{
++   switch (format) {
++   case VIRGL_FORMAT_B8G8R8A8_UNORM:
++   case VIRGL_FORMAT_B8G8R8X8_UNORM:
++   case VIRGL_FORMAT_B8G8R8A8_SRGB:
++   case VIRGL_FORMAT_B8G8R8X8_SRGB:
++   case VIRGL_FORMAT_R8G8B8A8_UNORM:
++   case VIRGL_FORMAT_R8G8B8X8_UNORM:
++   case VIRGL_FORMAT_R8G8B8A8_SRGB:
++   case VIRGL_FORMAT_R8G8B8X8_SRGB:
++      return true;
++   default:
++      return false;
++   }
++}
++
+ /*
+  * When using ANGLE/Metal, this function creates a Metal Texture and
+  * EGL image given certain flags.
+@@ -8765,7 +8792,12 @@ static void vrend_resource_metal_init(UNUSED struct vrend_resource *gr, UNUSED u
+    if (!vrend_state.native_share_texture)
+       return;
+ 
+-   if ((gr->base.bind & VIRGL_RES_BIND_SCANOUT) == 0)
++   const bool is_scanout = (gr->base.bind & VIRGL_RES_BIND_SCANOUT) != 0;
++   const bool fast_2d = vrend_metal_fast_readback_enabled() &&
++                        gr->base.target == PIPE_TEXTURE_2D &&
++                        gr->base.width0 >= 64 && gr->base.height0 >= 64 &&
++                        vrend_metal_format_supported_fast_2d(format);
++   if (!is_scanout && !fast_2d)
+       return;
+ 
+    if (gr->base.depth0 != 1 || gr->base.last_level != 0 || gr->base.nr_samples > 1)
+@@ -9981,11 +10013,114 @@ static bool do_readpixels(struct vrend_resource *res,
+    return true;
+ }
+ 
++#ifdef ENABLE_METAL
++/*
++ * O(H + N) cursor-advancing scatter/gather row copy into guest iovecs,
++ * replacing O(H * N) repeated vrend_write_to_iovec scans from iov[0].
++ */
++static void vrend_write_rows_to_iov_fast(const struct iovec *iov, int num_iovs,
++                                         size_t offset, const char *src,
++                                         uint32_t src_stride, uint32_t dst_stride,
++                                         uint32_t row_bytes, uint32_t height,
++                                         bool invert)
++{
++   int idx = 0;
++   while (idx < num_iovs && offset >= iov[idx].iov_len) {
++      offset -= iov[idx].iov_len;
++      idx++;
++   }
++   if (idx >= num_iovs)
++      return;
++
++   if (!invert && src_stride == row_bytes && dst_stride == row_bytes) {
++      size_t remaining = (size_t)row_bytes * height;
++      const char *p = src;
++      while (remaining > 0 && idx < num_iovs) {
++         size_t avail = iov[idx].iov_len - offset;
++         size_t chunk = remaining < avail ? remaining : avail;
++         memcpy((char *)iov[idx].iov_base + offset, p, chunk);
++         p += chunk;
++         remaining -= chunk;
++         offset += chunk;
++         if (offset == iov[idx].iov_len) {
++            offset = 0;
++            idx++;
++         }
++      }
++      return;
++   }
++
++   const size_t pad = dst_stride > row_bytes ? (size_t)(dst_stride - row_bytes) : 0;
++   for (uint32_t i = 0; i < height && idx < num_iovs; i++) {
++      const uint32_t src_row = invert ? (height - 1u - i) : i;
++      const char *p = src + (size_t)src_row * src_stride;
++      size_t rem = row_bytes;
++      while (rem > 0 && idx < num_iovs) {
++         size_t avail = iov[idx].iov_len - offset;
++         size_t chunk = rem < avail ? rem : avail;
++         memcpy((char *)iov[idx].iov_base + offset, p, chunk);
++         p += chunk;
++         rem -= chunk;
++         offset += chunk;
++         if (offset == iov[idx].iov_len) {
++            offset = 0;
++            idx++;
++         }
++      }
++      if (pad > 0 && i + 1u < height) {
++         size_t skip = pad;
++         while (skip > 0 && idx < num_iovs) {
++            size_t avail = iov[idx].iov_len - offset;
++            if (skip < avail) {
++               offset += skip;
++               skip = 0;
++            } else {
++               skip -= avail;
++               offset = 0;
++               idx++;
++            }
++         }
++      }
++   }
++}
++#endif
++
+ static int vrend_transfer_send_readpixels(struct vrend_context *ctx,
+                                           struct vrend_resource *res,
+                                           const struct iovec *iov, int num_iovs,
+                                           const struct vrend_transfer_info *info)
+ {
++#ifdef ENABLE_METAL
++   if (vrend_metal_fast_readback_enabled() &&
++       res->metal_texture && res->metal_native &&
++       info->box->depth == 1 && info->box->z == 0 &&
++       vrend_metal_format_supported_fast_2d(res->base.format)) {
++      const uint32_t h = u_minify(res->base.height0, info->level);
++      const uint32_t elsize = (uint32_t)util_format_get_blocksize(res->base.format);
++      const uint32_t y1 = res->y_0_top ? (h - info->box->y - info->box->height) : (uint32_t)info->box->y;
++      uint32_t src_stride = 0;
++
++      /* Always synchronize ANGLE/Metal before reading so no cross-queue freeze or stale frame can occur. */
++      glFinish();
++
++      const char *src = (const char *)virgl_metal_read_texture(
++         res->metal_texture, info->level,
++         (uint32_t)info->box->x, y1,
++         (uint32_t)info->box->width, (uint32_t)info->box->height,
++         elsize, &src_stride);
++      if (src) {
++         const uint32_t bwx = (uint32_t)info->box->width * elsize;
++         const uint32_t bh = (uint32_t)info->box->height;
++         const uint32_t dst_stride = info->stride
++            ? info->stride
++            : (u_minify(res->base.width0, info->level) * elsize);
++         vrend_write_rows_to_iov_fast(iov, num_iovs, (size_t)info->offset,
++                                      src, src_stride, dst_stride, bwx, bh,
++                                      res->y_0_top);
++         return 0;
++      }
++   }
++#endif
+    char *myptr = (char*)iov[0].iov_base + info->offset;
+    int need_temp = 0;
+    char *data;
+@@ -14153,12 +14288,13 @@ vrend_renderer_pipe_resource_set_type(struct vrend_context *ctx,
+             return EINVAL;
+          }
+          gr->egl_image = virgl_egl_metal_image_from_texture(egl, texture);
+-         virgl_metal_release_texture(texture);
+          if (!gr->egl_image) {
++            virgl_metal_release_texture(texture);
+             virgl_error("%s: failed to create egl image\n", __func__);
+             FREE(gr);
+             return EINVAL;
+          }
++         gr->metal_texture = texture;
+ 
+          gr->metal_native = true;
+          gr->storage_bits |= VREND_STORAGE_EGL_IMAGE;

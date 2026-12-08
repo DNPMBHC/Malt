@@ -325,7 +325,7 @@ private extension ContainerProvisioningServiceTests {
         XCTAssertEqual(qemu["TripleBuffering"] as? Bool, true)
         let extra = qemu["AdditionalArguments"] as? [String] ?? []
         XCTAssertTrue(extra.contains("virtio-blk-pci.num-queues=4"))
-        XCTAssertTrue(extra.contains("virtio-blk-pci.iothread=iothread0"))
+        XCTAssertFalse(extra.contains("virtio-blk-pci.iothread=iothread0"))
         let drives = try XCTUnwrap(plist["Drive"] as? [[String: Any]])
         XCTAssertEqual(drives.first?["Interface"] as? String, "VirtIO")
     }

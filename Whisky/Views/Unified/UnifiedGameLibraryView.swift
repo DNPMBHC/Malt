@@ -15,6 +15,7 @@ struct UnifiedGameLibraryView: View {
     @State private var engineFilter: UnifiedEngineKind?
     @State private var launchErrorMessage: String?
     @State private var discoveryEntry: UnifiedGameEntry?
+    @State private var pendingRemovalEntry: UnifiedGameEntry?
     @State private var isOpeningContainer: Bool = false
 
     private let gridColumns = [
@@ -24,20 +25,13 @@ struct UnifiedGameLibraryView: View {
     private var filteredEntries: [UnifiedGameEntry] {
         libraryStore.entries
             .filter { entry in
-                if let filter = engineFilter, entry.engineKind != filter {
-                    return false
-                }
-                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return true
-                }
+                if let filter = engineFilter, entry.engineKind != filter { return false }
+                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return true }
                 return entry.name.localizedCaseInsensitiveContains(searchText)
             }
             .sorted { lhs, rhs in
-                let leftDate = lhs.lastPlayedAt ?? .distantPast
-                let rightDate = rhs.lastPlayedAt ?? .distantPast
-                if leftDate != rightDate {
-                    return leftDate > rightDate
-                }
+                let leftDate = lhs.lastPlayedAt ?? .distantPast, rightDate = rhs.lastPlayedAt ?? .distantPast
+                if leftDate != rightDate { return leftDate > rightDate }
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
             }
     }
@@ -75,11 +69,37 @@ struct UnifiedGameLibraryView: View {
                             onSelectTier: { tier in updateTier(for: entry, tier: tier) },
                             onInheritGlobalSettings: { inheritGlobalSettings(for: entry) },
                             onRevealInFinder: { revealInFinder(entry) },
-                            onRemove: { libraryStore.remove(id: entry.id) }
+                            onRemove: {
+                                if entry.engineKind == .nativeWine && entry.bottleURL != nil {
+                                    pendingRemovalEntry = entry
+                                } else {
+                                    libraryStore.remove(id: entry.id)
+                                }
+                            }
                         )
                     }
                 }
             }
+        }
+        .confirmationDialog(
+            "卸载「\(pendingRemovalEntry?.name ?? "")」？",
+            isPresented: Binding(
+                get: { pendingRemovalEntry != nil },
+                set: { if !$0 { pendingRemovalEntry = nil } }
+            )
+        ) {
+            if let entry = pendingRemovalEntry {
+                Button("完全卸载容器与游戏（彻底释放磁盘）", role: .destructive) {
+                    performRemoval(entry, deleteContainer: true)
+                }
+                Button("仅从游戏库移除（保留容器文件）") {
+                    performRemoval(entry, deleteContainer: false)
+                }
+            }
+            Button("取消", role: .cancel) { pendingRemovalEntry = nil }
+        } message: {
+            let bottleName = pendingRemovalEntry?.bottleURL?.lastPathComponent ?? ""
+            Text("选择「完全卸载」将停止该容器内所有进程，彻底删除容器「\(bottleName)」目录与缓存（不会删除共享内核和其他外置盘游戏）。")
         }
         .sheet(item: $discoveryEntry) { entry in
             InstalledGameDiscoverySheet(
@@ -150,47 +170,27 @@ struct UnifiedGameLibraryView: View {
         AppSection {
             VStack(spacing: 16) {
                 Image(systemName: libraryStore.entries.isEmpty ? "gamecontroller" : "magnifyingglass")
-                    .font(.system(size: 32, weight: .regular))
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
+                    .font(.system(size: 32, weight: .regular)).foregroundStyle(.secondary).accessibilityHidden(true)
                 VStack(spacing: 6) {
-                    Text(libraryStore.entries.isEmpty ? "添加你的第一款游戏" : "没有匹配的游戏")
-                        .font(.headline)
+                    Text(libraryStore.entries.isEmpty ? "添加你的第一款游戏" : "没有匹配的游戏").font(.headline)
                     Text(libraryStore.entries.isEmpty
-                         ? "选择 .exe 或 .msi 安装包，开始配置游戏。"
-                         : "试试其他名称，或清除运行方式筛选。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
+                         ? "选择 .exe 或 .msi 安装包，开始配置游戏。" : "试试其他名称，或清除运行方式筛选。")
+                        .font(.subheadline).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
                 }
                 if libraryStore.entries.isEmpty {
-                    Button("选择安装包", action: onOpenInstaller)
-                        .buttonStyle(.borderedProminent)
+                    Button("选择安装包", action: onOpenInstaller).buttonStyle(.borderedProminent)
                 } else {
-                    Button("清除搜索与筛选", action: clearFilters)
-                        .buttonStyle(.bordered)
+                    Button("清除搜索与筛选", action: clearFilters).buttonStyle(.bordered)
                 }
-            }
-            .frame(maxWidth: .infinity, minHeight: 260)
-            .padding(.vertical, 24)
+            }.frame(maxWidth: .infinity, minHeight: 260).padding(.vertical, 24)
         }
     }
-
-    private func clearFilters() {
-        searchText = ""
-        engineFilter = nil
-    }
-
+    private func clearFilters() { searchText = ""; engineFilter = nil }
     private func launchStageLabel(for entry: UnifiedGameEntry) -> String {
         let status = orchestrator.lastStatusMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !status.isEmpty {
-            return InstalledGameDiscoverySection.redactedMessage(status)
-        }
-        if entry.engineKind == .antiCheatVM {
-            return "正在打开 Windows 容器并准备网络…"
-        }
-        return "正在准备原生转译环境…"
+        if !status.isEmpty { return InstalledGameDiscoverySection.redactedMessage(status) }
+        return entry.engineKind == .antiCheatVM ? "正在打开 Windows 容器并准备网络…" : "正在准备原生转译环境…"
     }
 
     private func openWindowsContainer() {
@@ -247,6 +247,19 @@ struct UnifiedGameLibraryView: View {
         var updated = entry
         updated.inheritsGlobalPerformanceSettings = true
         libraryStore.upsert(updated)
+    }
+
+    private func performRemoval(_ entry: UnifiedGameEntry, deleteContainer: Bool) {
+        pendingRemovalEntry = nil
+        Task {
+            do {
+                try await orchestrator.removeGameEntry(entry, deleteContainer: deleteContainer)
+            } catch {
+                await MainActor.run {
+                    launchErrorMessage = InstalledGameDiscoverySection.redactedMessage(error.localizedDescription)
+                }
+            }
+        }
     }
 
     private func revealInFinder(_ entry: UnifiedGameEntry) {
@@ -337,47 +350,31 @@ private struct UnifiedGameCard: View {
                 Button(action: onInheritGlobalSettings) {
                     if entry.inheritsGlobalPerformanceSettings != false {
                         Label("继承全局设置", systemImage: "checkmark")
-                    } else {
-                        Text("继承全局设置")
-                    }
+                    } else { Text("继承全局设置") }
                 }
                 Divider()
                 ForEach(PerformancePresetTier.allCases, id: \.self) { tier in
-                    Button {
-                        onSelectTier(tier)
-                    } label: {
+                    Button { onSelectTier(tier) } label: {
                         if entry.inheritsGlobalPerformanceSettings == false && entry.presetTier == tier {
                             Label(tier.displayName, systemImage: "checkmark")
-                        } else {
-                            Text(tier.displayName)
-                        }
+                        } else { Text(tier.displayName) }
                     }
                 }
             }
         }
-        if entry.engineKind == .antiCheatVM {
-            Button("扫描游戏入口…", action: onScanExecutable)
-        }
+        Button("扫描游戏入口…", action: onScanExecutable)
         Button("手动设置主程序…", action: onConfigureExecutable)
         Button("在访达中显示", action: onRevealInFinder)
         Divider()
-        Button("从游戏库移除", role: .destructive, action: onRemove)
+        Button(entry.engineKind == .nativeWine ? "卸载 / 移除…" : "从游戏库移除", role: .destructive, action: onRemove)
     }
-
     @ViewBuilder
     private var gameIconView: some View {
-        if let iconPath = entry.iconPath,
-           let nsImage = NSImage(contentsOfFile: iconPath) {
-            Image(nsImage: nsImage)
-                .resizable()
-                .scaledToFit()
-                .frame(width: 40, height: 40)
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
+        if let iconPath = entry.iconPath, let nsImage = NSImage(contentsOfFile: iconPath) {
+            Image(nsImage: nsImage).resizable().scaledToFit().frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 8)).accessibilityHidden(true)
         } else {
-            Image(systemName: "gamecontroller")
-                .font(.title2)
-                .foregroundStyle(.secondary)
+            Image(systemName: "gamecontroller").font(.title2).foregroundStyle(.secondary)
                 .frame(width: 40, height: 40)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 .accessibilityHidden(true)

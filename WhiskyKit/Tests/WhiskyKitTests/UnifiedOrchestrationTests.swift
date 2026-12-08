@@ -121,6 +121,22 @@ final class UnifiedOrchestrationTests: XCTestCase {
 
     let rec16 = HardwareAutoTuner.recommend(for: p16, benchmarkScore: 72.0, durationSeconds: 11.2)
     XCTAssertEqual(rec16.recommendedVCPU, 4)
+
+    let m4Real = HardwareProfileSnapshot(
+      chipName: "Apple M4", totalCores: 10, performanceCores: 4, efficiencyCores: 6,
+      physicalMemoryGiB: 16, displayRefreshRateHz: 120,
+      recommendedStoragePath: "/Volumes/FastSSD/whisky-phase2-guest"
+    )
+    XCTAssertEqual(HardwareAutoTuner.recommendedVCPUCount(for: m4Real), 4)
+    XCTAssertEqual(HardwareAutoTuner.safeVCPUOptions(for: m4Real), [3, 4, 6, 8])
+
+    let m4Pro = HardwareProfileSnapshot(
+      chipName: "Apple M4 Pro", totalCores: 12, performanceCores: 6, efficiencyCores: 6,
+      physicalMemoryGiB: 24, displayRefreshRateHz: 120,
+      recommendedStoragePath: "/Volumes/FastSSD/whisky-phase2-guest"
+    )
+    XCTAssertEqual(HardwareAutoTuner.recommendedVCPUCount(for: m4Pro), 6)
+    XCTAssertEqual(HardwareAutoTuner.safeVCPUOptions(for: m4Pro), [4, 6, 8, 10])
     XCTAssertEqual(rec16.recommendedRAMGiB, 10)
     XCTAssertEqual(rec16.recommendedTier, .balanced)
     XCTAssertEqual(rec16.mouseCoalesceMicros, 1500)

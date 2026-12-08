@@ -340,9 +340,11 @@ public extension VirtualUSBTransferService {
         """
     }
 
-    /// Temporarily enables wuauserv to install zh-CN IME dictionaries & pack, then restores pause.
+    /// Installs zh-CN IME & language pack via wuauserv and applies zh-CN UI/IME in the interactive user session.
     static func guestChineseIMERepairPowerShell() -> String {
-        """
+        let pinyinTip = "0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}"
+        let argExpr = #"-NoProfile -EP Bypass -File `"$userPs`""#
+        return """
         $ErrorActionPreference='Continue';
         $origWu=(Get-Service wuauserv -ErrorAction SilentlyContinue).StartType;
         Set-Service wuauserv -StartupType Manual -ErrorAction SilentlyContinue;
@@ -352,15 +354,37 @@ public extension VirtualUSBTransferService {
         Install-Language -Language zh-CN -CopyToSettings -ErrorAction SilentlyContinue | Out-Null;
         $state=(Get-WindowsCapability -Online -Name 'Language.Basic~~~zh-CN~0.0.1.0').State;
         if ($state -eq 'Installed') {
-          Set-WinUILanguageOverride -Language zh-CN -ErrorAction SilentlyContinue;
+          Set-TimeZone -Id 'China Standard Time' -ErrorAction SilentlyContinue;
           Set-WinSystemLocale -SystemLocale zh-CN -ErrorAction SilentlyContinue;
+          $userPs = "$env:ProgramData\\Malt\\apply-zh-cn-ui.ps1";
+          New-Item -ItemType Directory -Path "$env:ProgramData\\Malt" -Force | Out-Null;
+          @"
+        `$ErrorActionPreference='Continue'
+        `$list = New-WinUserLanguageList 'zh-CN'
+        `$list[0].InputMethodTips.Clear(); `$list[0].InputMethodTips.Add('\(pinyinTip)')
+        `$list.Add('en-US')
+        `$list[1].InputMethodTips.Clear(); `$list[1].InputMethodTips.Add('0409:00000409')
+        Set-WinUserLanguageList -LanguageList `$list -Force
+        Set-WinUILanguageOverride -Language zh-CN; Set-Culture zh-CN
+        Set-WinHomeLocation -GeoId 45
+        Set-WinDefaultInputMethodOverride -InputTip '\(pinyinTip)'
+        Copy-UserInternationalSettingsToSystem -WelcomeScreen `$true -NewUser `$true
+        "@ | Set-Content -Encoding UTF8 -LiteralPath $userPs;
+          $exp=Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" | Select-Object -First 1;
+          if ($exp) {
+            $own=Invoke-CimMethod -InputObject $exp -MethodName GetOwner;
+            $acct="$($own.Domain)\\$($own.User)";
+            $act=New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "\(argExpr)";
+            $pri=New-ScheduledTaskPrincipal -UserId $acct -LogonType Interactive -RunLevel Highest;
+            $set=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries;
+            Register-ScheduledTask -TaskName 'MaltApplyZhCN' -Action $act `
+              -Principal $pri -Settings $set -Force | Out-Null;
+            Start-ScheduledTask -TaskName 'MaltApplyZhCN'; Start-Sleep -Seconds 3;
+            Unregister-ScheduledTask -TaskName 'MaltApplyZhCN' -Confirm:$false -ErrorAction SilentlyContinue;
+          } else { & powershell.exe -NoProfile -EP Bypass -File $userPs }
           Write-Output 'ZH_CN_IME_REPAIR_INSTALLED';
-        } else {
-          Write-Output ('ZH_CN_IME_REPAIR_STATE=' + $state);
-        };
-        if ($origWu -eq 'Disabled') {
-          Stop-Service wuauserv -Force -ErrorAction SilentlyContinue;
-        }
+        } else { Write-Output ('ZH_CN_IME_REPAIR_STATE=' + $state) };
+        if ($origWu -eq 'Disabled') { Stop-Service wuauserv -Force -ErrorAction SilentlyContinue }
         """
     }
 }

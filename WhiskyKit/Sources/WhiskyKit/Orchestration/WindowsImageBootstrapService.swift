@@ -17,19 +17,28 @@ public struct WindowsImageValidationResult: Equatable, Sendable {
     }
 }
 
-/// Progress snapshot emitted while downloading an official Windows 11 ARM64 ISO.
+/// Progress snapshot emitted while downloading an official Windows 11 ARM64 image or driver asset.
 public struct WindowsImageDownloadProgress: Equatable, Sendable {
     public let receivedBytes: Int64
     public let expectedBytes: Int64
+    public let bytesPerSecond: Double
+    public let label: String?
 
     public var fractionCompleted: Double {
         guard expectedBytes > 0 else { return 0 }
         return min(1.0, max(0.0, Double(receivedBytes) / Double(expectedBytes)))
     }
 
-    public init(receivedBytes: Int64, expectedBytes: Int64) {
+    public init(
+        receivedBytes: Int64,
+        expectedBytes: Int64,
+        bytesPerSecond: Double = 0,
+        label: String? = nil
+    ) {
         self.receivedBytes = receivedBytes
         self.expectedBytes = expectedBytes
+        self.bytesPerSecond = bytesPerSecond
+        self.label = label
     }
 }
 
@@ -46,7 +55,7 @@ public struct UnattendedWindowsConfig: Codable, Equatable, Sendable {
     public init(
         computerName: String = "MALT-WIN11",
         username: String = "malt",
-        setupUILanguage: String = "en-US",
+        setupUILanguage: String = "zh-CN",
         autoDetectSetupLanguage: Bool = true,
         locale: String = "zh-CN",
         timeZone: String = "China Standard Time",
@@ -111,12 +120,13 @@ public struct WindowsImageBootstrapService: Sendable {
         return WindowsImageValidationResult(isoURL: standardized, sizeBytes: sizeBytes, formatSignature: signature)
     }
 
-    /// Downloads an official HTTPS ISO with HTTP Range resume and optional SHA-256 verification.
+    /// Downloads an official HTTPS ISO with chunked HTTP Range resume, auto-retry, and optional SHA-256 verification.
     public func downloadOfficialISO(
         from sourceURL: URL,
         expectedSHA256: String? = nil,
         destinationDirectory: URL? = nil,
         minimumSizeBytes: Int64 = 1_073_741_824,
+        progressLabel: String = "正在下载官方镜像",
         fileManager: FileManager = .default,
         onProgress: (@Sendable (WindowsImageDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
@@ -129,38 +139,15 @@ public struct WindowsImageBootstrapService: Sendable {
         let finalURL = targetDir.appending(path: filename)
         let partURL = targetDir.appending(path: filename + ".part")
 
-        var existingBytes: Int64 = 0
-        if fileManager.fileExists(atPath: partURL.path(percentEncoded: false)) {
-            let attrs = try? fileManager.attributesOfItem(atPath: partURL.path(percentEncoded: false))
-            existingBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
-        }
-
-        var request = URLRequest(url: sourceURL)
-        request.timeoutInterval = 60
-        if existingBytes > 0 {
-            request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
-        }
-
-        let (byteStream, response) = try await URLSession.shared.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            throw UnifiedOrchestrationError.backendUnavailable("官方镜像下载请求未成功，请确认下载链接有效且未过期。")
-        }
-
-        let isResuming = http.statusCode == 206 && existingBytes > 0
-        let contentLength = http.expectedContentLength > 0 ? http.expectedContentLength : 0
-        let totalExpected = isResuming ? (existingBytes + contentLength) : contentLength
-        let handle = try openPartFileHandle(at: partURL, resuming: isResuming, fileManager: fileManager)
-        defer { try? handle.close() }
-
-        var received: Int64 = isResuming ? existingBytes : 0
-        try await streamDownloadBytes(
-            byteStream, to: handle, received: &received, expected: totalExpected, onProgress: onProgress
+        try await ChunkedResumableDownloader.downloadWithRetry(
+            from: sourceURL, toPartURL: partURL, label: progressLabel,
+            fileManager: fileManager, onProgress: onProgress
         )
-
         if let expectedHash = expectedSHA256?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
            !expectedHash.isEmpty {
-            let actualHash = try computeFileSHA256(at: partURL)
+            let actualHash = try ChunkedResumableDownloader.computeSHA256(at: partURL)
             guard actualHash == expectedHash else {
+                try? fileManager.removeItem(at: partURL)
                 throw UnifiedOrchestrationError.backendUnavailable("下载文件的 SHA-256 校验值不匹配，请重新获取官方镜像。")
             }
         }
@@ -170,6 +157,67 @@ public struct WindowsImageBootstrapService: Sendable {
         try fileManager.moveItem(at: partURL, to: finalURL)
         _ = try validateWindowsARM64ISO(at: finalURL, minimumSizeBytes: minimumSizeBytes, fileManager: fileManager)
         return finalURL
+    }
+
+    /// Downloads a verified Microsoft official ARM64 `.esd` from Microsoft's delivery CDN with SHA-1 verification.
+    public func downloadOfficialCatalogESD(
+        option: WindowsOfficialImageOption,
+        destinationDirectory: URL? = nil,
+        fileManager: FileManager = .default,
+        onProgress: (@Sendable (WindowsImageDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
+        guard let host = option.downloadURL.host?.lowercased(), host.hasSuffix(".microsoft.com") else {
+            throw UnifiedOrchestrationError.backendUnavailable("镜像来源非微软官方域名，已拒绝下载。")
+        }
+        let targetDir = destinationDirectory ?? Self.defaultISOCacheDirectory(fileManager: fileManager)
+        try fileManager.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        let finalURL = targetDir.appending(path: option.filename)
+        let partURL = targetDir.appending(path: option.filename + ".part")
+
+        if fileManager.fileExists(atPath: finalURL.path(percentEncoded: false)) {
+            if let existingSHA1 = try? ChunkedResumableDownloader.computeSHA1(at: finalURL),
+               existingSHA1 == option.sha1.lowercased() {
+                return finalURL
+            }
+            try? fileManager.removeItem(at: finalURL)
+        }
+        try await ChunkedResumableDownloader.downloadWithRetry(
+            from: option.downloadURL, toPartURL: partURL,
+            label: "正在下载微软官方 Windows 11 ARM64（\(option.language.shortLabel)）",
+            fileManager: fileManager, onProgress: onProgress
+        )
+        let actualSHA1 = try ChunkedResumableDownloader.computeSHA1(at: partURL)
+        guard actualSHA1 == option.sha1.lowercased() else {
+            try? fileManager.removeItem(at: partURL)
+            throw UnifiedOrchestrationError.backendUnavailable("微软官方镜像 SHA-1 校验未通过，已清理损坏缓存，请重试。")
+        }
+        if fileManager.fileExists(atPath: finalURL.path(percentEncoded: false)) {
+            try fileManager.removeItem(at: finalURL)
+        }
+        try fileManager.moveItem(at: partURL, to: finalURL)
+        return finalURL
+    }
+
+    /// Downloads an HTTPS archive or installer (`.tar.xz`, `.tar.gz`, `.exe`) with chunked Range resume and auto-retry.
+    public func downloadArchiveWithResume(
+        from sourceURL: URL, destinationURL: URL, label: String,
+        fileManager: FileManager = .default,
+        onProgress: (@Sendable (WindowsImageDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
+        guard sourceURL.scheme?.lowercased() == "https", sourceURL.host != nil else {
+            throw UnifiedOrchestrationError.backendUnavailable("仅支持通过 HTTPS 官方直链下载组件。")
+        }
+        let targetURL = destinationURL.standardizedFileURL
+        try fileManager.createDirectory(at: targetURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let partURL = targetURL.deletingLastPathComponent().appending(path: targetURL.lastPathComponent + ".part")
+        try await ChunkedResumableDownloader.downloadWithRetry(
+            from: sourceURL, toPartURL: partURL, label: label, fileManager: fileManager, onProgress: onProgress
+        )
+        if fileManager.fileExists(atPath: targetURL.path(percentEncoded: false)) {
+            try fileManager.removeItem(at: targetURL)
+        }
+        try fileManager.moveItem(at: partURL, to: targetURL)
+        return targetURL
     }
 
     /// Downloads and caches the official open-source UTM guest tools ISO if no local copy is present.
@@ -184,6 +232,7 @@ public struct WindowsImageBootstrapService: Sendable {
             from: ContainerBootstrapPreflight.officialGuestToolsISOURL,
             destinationDirectory: ContainerBootstrapPreflight.defaultDriverCacheDirectory(fileManager: fileManager),
             minimumSizeBytes: ContainerBootstrapPreflight.minimumDriverISOSizeBytes,
+            progressLabel: "正在下载开源 VirtIO / 3D 驱动包",
             fileManager: fileManager, onProgress: onProgress
         )
     }
@@ -340,59 +389,7 @@ private extension WindowsImageBootstrapService {
     func sanitizedISOFilename(from sourceURL: URL) -> String {
         let raw = sourceURL.lastPathComponent
         let cleaned = raw.replacingOccurrences(of: "[^A-Za-z0-9._-]", with: "_", options: .regularExpression)
-        if cleaned.lowercased().hasSuffix(".iso") && cleaned.count > 4 {
-            return cleaned
-        }
+        if cleaned.lowercased().hasSuffix(".iso") && cleaned.count > 4 { return cleaned }
         return "Win11_ARM64_Official.iso"
-    }
-
-    func openPartFileHandle(at url: URL, resuming: Bool, fileManager: FileManager) throws -> FileHandle {
-        let path = url.path(percentEncoded: false)
-        if !fileManager.fileExists(atPath: path) || !resuming {
-            fileManager.createFile(atPath: path, contents: nil)
-        }
-        let handle = try FileHandle(forWritingTo: url)
-        if resuming {
-            try handle.seekToEnd()
-        } else {
-            try handle.truncate(atOffset: 0)
-        }
-        return handle
-    }
-
-    func streamDownloadBytes(
-        _ stream: URLSession.AsyncBytes,
-        to handle: FileHandle,
-        received: inout Int64,
-        expected: Int64,
-        onProgress: (@Sendable (WindowsImageDownloadProgress) -> Void)?
-    ) async throws {
-        var buffer = Data()
-        buffer.reserveCapacity(262_144)
-        for try await byte in stream {
-            try Task.checkCancellation()
-            buffer.append(byte)
-            if buffer.count >= 262_144 {
-                try handle.write(contentsOf: buffer)
-                received += Int64(buffer.count)
-                buffer.removeAll(keepingCapacity: true)
-                onProgress?(WindowsImageDownloadProgress(receivedBytes: received, expectedBytes: expected))
-            }
-        }
-        if !buffer.isEmpty {
-            try handle.write(contentsOf: buffer)
-            received += Int64(buffer.count)
-            onProgress?(WindowsImageDownloadProgress(receivedBytes: received, expectedBytes: expected))
-        }
-    }
-
-    func computeFileSHA256(at url: URL) throws -> String {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hasher = SHA256()
-        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
-            hasher.update(data: chunk)
-        }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

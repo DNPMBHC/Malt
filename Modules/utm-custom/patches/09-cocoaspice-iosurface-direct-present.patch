@@ -1,5 +1,5 @@
 diff --git a/Sources/CocoaSpice/CSDisplay.m b/Sources/CocoaSpice/CSDisplay.m
-index fbb8496..ac633d9 100644
+index fbb8496..e2d26c8 100644
 --- a/Sources/CocoaSpice/CSDisplay.m
 +++ b/Sources/CocoaSpice/CSDisplay.m
 @@ -27,6 +27,9 @@
@@ -52,8 +52,7 @@ index fbb8496..ac633d9 100644
          self.presentTexture = nil;
          if (self.isGLEnabled) {
              if (self.delayedScanoutSurface) {
-@@ -278,6 +292,16 @@ - (SpiceChannel *)spiceChannel {
-     return SPICE_CHANNEL(self.channel);
+@@ -279,6 +293,16 @@ - (SpiceChannel *)spiceChannel {
  }
  
  - (void)screenshotWithCompletion:(screenshotCallback_t)completion {
@@ -69,7 +68,8 @@ index fbb8496..ac633d9 100644
 +    }
      [CSMain.sharedInstance asyncWith:^{
          CGImageRef img = NULL;
-@@ -522,12 +546,141 @@ - (void)rebuildScanoutTextureWithSurface:(IOSurfaceRef)surface width:(NSUInteger
+ 
+@@ -522,12 +546,163 @@ - (void)rebuildScanoutTextureWithSurface:(IOSurfaceRef)surface width:(NSUInteger
      self.canvasArea = CGRectMake(0, 0, width, height);
      self.glTexture = [self.device newTextureWithDescriptor:textureDescriptor iosurface:surface plane:0];
      CFRelease(surface);
@@ -101,33 +101,56 @@ index fbb8496..ac633d9 100644
  
 +/// 0 = legacy single-shadow, 1 = ring (3-slot dedicated queue mailbox, default), 2 = immediate zero-copy.
 ++ (NSInteger)displayPresentMode {
-+    NSString *legacyFlag = NSProcessInfo.processInfo.environment[@"UTM_IOSURFACE_DIRECT_PRESENT"];
-+    if ((legacyFlag.length > 0 && [legacyFlag isEqualToString:@"0"])
-+        || [NSProcessInfo.processInfo.arguments containsObject:@"--disable-iosurface-direct-present"]) {
-+        return 0;
-+    }
-+    NSString *modeEnv = NSProcessInfo.processInfo.environment[@"UTM_DISPLAY_PRESENT_MODE"];
-+    if (modeEnv.length > 0) {
-+        NSString *lower = modeEnv.lowercaseString;
-+        if ([lower isEqualToString:@"legacy"] || [lower isEqualToString:@"shadow"]) {
-+            return 0;
++    static NSInteger cachedMode = 1;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
++        NSString *legacyFlag = env[@"UTM_IOSURFACE_DIRECT_PRESENT"];
++        if ((legacyFlag.length > 0 && [legacyFlag isEqualToString:@"0"])
++            || [NSProcessInfo.processInfo.arguments containsObject:@"--disable-iosurface-direct-present"]) {
++            cachedMode = 0;
++            return;
 +        }
-+        if ([lower isEqualToString:@"immediate"] || [lower isEqualToString:@"direct"] || [lower isEqualToString:@"zerocopy"]) {
-+            return 2;
++        NSString *modeEnv = env[@"UTM_DISPLAY_PRESENT_MODE"];
++        if (modeEnv.length > 0) {
++            NSString *lower = modeEnv.lowercaseString;
++            if ([lower isEqualToString:@"legacy"] || [lower isEqualToString:@"shadow"]) {
++                cachedMode = 0;
++                return;
++            }
++            if ([lower isEqualToString:@"immediate"] || [lower isEqualToString:@"direct"] || [lower isEqualToString:@"zerocopy"]) {
++                cachedMode = 2;
++                return;
++            }
 +        }
-+    }
-+    return 1;
++        cachedMode = 1;
++    });
++    return cachedMode;
++}
++
+++ (nullable NSString *)resolvedTelemetryFallbackPath {
++    static NSString *cachedFallbackPath = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
++        cachedFallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
++    });
++    return cachedFallbackPath;
 +}
 +
 ++ (nullable NSString *)resolvedTelemetryLogPath {
-+    NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
-+    NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
-+    if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0) {
-+        return nil;
-+    }
-+    NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-+    NSString *sandboxPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
-+    return logPath.length > 0 ? logPath : sandboxPath;
++    static NSString *cachedLogPath = nil;
++    static dispatch_once_t onceToken;
++    dispatch_once(&onceToken, ^{
++        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
++        NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
++        if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0) {
++            cachedLogPath = nil;
++            return;
++        }
++        cachedLogPath = logPath.length > 0 ? logPath : [self resolvedTelemetryFallbackPath];
++    });
++    return cachedLogPath;
 +}
 +
 ++ (void)appendPresentTelemetryLine:(NSString *)line {
@@ -135,8 +158,7 @@ index fbb8496..ac633d9 100644
 +    if (logPath.length == 0 || line.length == 0) {
 +        return;
 +    }
-+    NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-+    NSString *fallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
++    NSString *fallbackPath = [self resolvedTelemetryFallbackPath];
 +    NSData *payload = [line dataUsingEncoding:NSUTF8StringEncoding];
 +    if (payload.length == 0) {
 +        return;
@@ -211,7 +233,7 @@ index fbb8496..ac633d9 100644
  /// Allocate the private texture the scanout is copied into. See
  /// `copyScanoutRect:withCompletion:` for why the copy exists.
  - (void)rebuildShadowTextureWithWidth:(NSUInteger)width height:(NSUInteger)height {
-@@ -579,6 +732,77 @@ - (void)rebuildShadowTextureWithWidth:(NSUInteger)width height:(NSUInteger)heigh
+@@ -579,6 +754,77 @@ - (void)rebuildShadowTextureWithWidth:(NSUInteger)width height:(NSUInteger)heigh
  - (void)copyScanoutRect:(CGRect)rect withCompletion:(nonnull completionCallback_t)completion {
      g_assert(CSMain.sharedInstance.isCurrentContextMain);
      id<MTLTexture> source = self.glTexture;
@@ -290,7 +312,7 @@ index fbb8496..ac633d9 100644
      id<MTLCommandQueue> queue = self.renderers.firstObject.commandQueue;
      id<MTLCommandBuffer> commandBuffer = nil;
 diff --git a/Sources/CocoaSpiceRenderer/CSMetalRenderer.m b/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
-index 32e0c74..bc283ce 100644
+index 32e0c74..7025184 100644
 --- a/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
 +++ b/Sources/CocoaSpiceRenderer/CSMetalRenderer.m
 @@ -24,6 +24,9 @@
@@ -317,7 +339,7 @@ index 32e0c74..bc283ce 100644
  }
  
  @synthesize device = _device;
-@@ -429,6 +436,64 @@ - (void)disableRender {
+@@ -429,6 +436,71 @@ - (void)disableRender {
      });
  }
  
@@ -327,14 +349,21 @@ index 32e0c74..bc283ce 100644
 +                                  cursorOrigin:(CGPoint)cursorOrigin
 +                                         scale:(CGFloat)viewportScale
 +                                  viewportSize:(vector_uint2)viewportSize {
-+    NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
-+    NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
-+    if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0) {
-+        return;
-+    }
-+    NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
-+    NSString *fallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
-+    NSString *primaryPath = logPath.length > 0 ? logPath : fallbackPath;
++    static NSString *cachedPrimaryPath = nil;
++    static NSString *cachedFallbackPath = nil;
++    static dispatch_once_t telOnceToken;
++    dispatch_once(&telOnceToken, ^{
++        NSDictionary<NSString *, NSString *> *env = NSProcessInfo.processInfo.environment;
++        NSString *logPath = env[@"UTM_NEPTUNE_PROFILE_LOG"];
++        if (logPath.length == 0 && env[@"UTM_NPT_PROFILE_PERIOD_MS"].integerValue <= 0) {
++            return;
++        }
++        NSURL *cachesRoot = [NSFileManager.defaultManager URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask].firstObject;
++        cachedFallbackPath = cachesRoot ? [cachesRoot URLByAppendingPathComponent:@"neptune-latest.log"].path : nil;
++        cachedPrimaryPath = logPath.length > 0 ? logPath : cachedFallbackPath;
++    });
++    NSString *primaryPath = cachedPrimaryPath;
++    NSString *fallbackPath = cachedFallbackPath;
 +    if (primaryPath.length == 0) {
 +        return;
 +    }
@@ -382,13 +411,18 @@ index 32e0c74..bc283ce 100644
  - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
              drawSource:(id<CSRenderSource>)source
          viewportOrigin:(CGPoint)viewportOrigin
-@@ -436,6 +501,55 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
+@@ -436,6 +508,60 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
            viewportSize:(vector_uint2)viewportSize
                 sampler:(id<MTLSamplerState>)sampler
    renderPassDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor {
-+    NSString *directEnv = NSProcessInfo.processInfo.environment[@"UTM_IOSURFACE_DIRECT_PRESENT"];
-+    BOOL directEnabled = !(directEnv.length > 0 && [directEnv isEqualToString:@"0"])
-+        && ![NSProcessInfo.processInfo.arguments containsObject:@"--disable-iosurface-direct-present"];
++    static BOOL cachedDirectEnabled = YES;
++    static dispatch_once_t directOnceToken;
++    dispatch_once(&directOnceToken, ^{
++        NSString *directEnv = NSProcessInfo.processInfo.environment[@"UTM_IOSURFACE_DIRECT_PRESENT"];
++        cachedDirectEnabled = !(directEnv.length > 0 && [directEnv isEqualToString:@"0"])
++            && ![NSProcessInfo.processInfo.arguments containsObject:@"--disable-iosurface-direct-present"];
++    });
++    BOOL directEnabled = cachedDirectEnabled;
 +    id<MTLTexture> dstTexture = renderPassDescriptor.colorAttachments[0].texture;
 +    id<MTLTexture> srcTexture = source.texture;
 +    id<CSRenderSource> cursorSource = source.cursorSource;
@@ -438,7 +472,7 @@ index 32e0c74..bc283ce 100644
      id<MTLRenderCommandEncoder> renderEncoder =
          [commandBuffer renderCommandEncoderWithDescriptor:renderPassDescriptor];
      renderEncoder.label = @"View Presentation";
-@@ -444,9 +555,6 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
+@@ -444,9 +570,6 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
  
      NSAssert(source.isVisible, @"Screen should be visible at this point!");
  
@@ -448,7 +482,7 @@ index 32e0c74..bc283ce 100644
      [self _renderEncoder:renderEncoder
              drawAtOrigin:origin
                     scale:viewportScale
-@@ -454,28 +562,33 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
+@@ -454,28 +577,33 @@ - (BOOL)_renderCommand:(id<MTLCommandBuffer>)commandBuffer
              numVerticies:source.numVertices
                  hasAlpha:source.hasAlpha
                isInverted:source.isInverted

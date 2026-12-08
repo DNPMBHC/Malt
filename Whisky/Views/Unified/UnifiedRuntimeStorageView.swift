@@ -25,10 +25,14 @@ struct UnifiedRuntimeStorageView: View {
     @State private var cacheIssues: [ShaderCacheIssue] = []
     @State private var isCacheBusy = false
     @State private var showCacheCleanupConfirmation = false
+    @State private var nativeBottles: [URL] = []
+    @State private var pendingUninstallBottle: URL?
+    @State private var isUninstallingBottle = false
 
     var body: some View {
         AppPage(title: "环境与存储", subtitle: "检查运行组件、容器与缓存。") {
             runtimeHealthCard
+            nativeBottlesCard
             storageAndCacheCard
             AppSection {
                 DisclosureGroup("容器网络设置", isExpanded: $showNetworkOptions) {
@@ -225,6 +229,49 @@ struct UnifiedRuntimeStorageView: View {
 }
 
 private extension UnifiedRuntimeStorageView {
+    var nativeBottlesCard: some View {
+        AppSection(title: "原生转译游戏容器（内置盘与外置盘）") {
+            if nativeBottles.isEmpty {
+                Text("当前尚未创建原生转译容器；安装 Steam 或其他 Windows 游戏时会自动创建独立容器。")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(nativeBottles, id: \.self) { bottleURL in
+                    let vol = WhiskyWineInstaller.externalVolumeRoot(for: bottleURL)?.lastPathComponent ?? "内置盘"
+                    AppAdaptiveRow {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Label("\(bottleURL.lastPathComponent)（\(vol)）", systemImage: "shippingbox")
+                                .font(.subheadline.weight(.medium))
+                            Text(InstalledGameDiscoverySection.redactedPath(bottleURL.path(percentEncoded: false)))
+                                .font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    } trailing: {
+                        HStack(spacing: 8) {
+                            Button("访达") { NSWorkspace.shared.activateFileViewerSelecting([bottleURL]) }
+                                .buttonStyle(.bordered).controlSize(.small)
+                            Button("完全卸载", role: .destructive) { pendingUninstallBottle = bottleURL }
+                                .buttonStyle(.bordered).controlSize(.small).disabled(isUninstallingBottle)
+                        }
+                    }
+                }
+            }
+        }
+        .confirmationDialog(
+            "完全卸载原生转译容器「\(pendingUninstallBottle?.lastPathComponent ?? "")」？",
+            isPresented: Binding(
+                get: { pendingUninstallBottle != nil },
+                set: { if !$0 { pendingUninstallBottle = nil } }
+            )
+        ) {
+            if let bottleURL = pendingUninstallBottle {
+                Button("确认完全卸载（删除整个容器）", role: .destructive) { uninstallNativeBottle(bottleURL) }
+            }
+            Button("取消", role: .cancel) { pendingUninstallBottle = nil }
+        } message: {
+            Text("将结束该容器内所有进程，彻底删除容器目录、注册表与着色器缓存，并清理关联游戏库条目；不会删除共享内核和其他外置盘游戏。")
+        }
+    }
+
     var resolvedStoragePath: String {
         preferences.preferredStoragePath.isEmpty ? hardware.recommendedStoragePath : preferences.preferredStoragePath
     }
@@ -233,7 +280,32 @@ private extension UnifiedRuntimeStorageView {
         hardware = HardwareAutoTuner().detectHardwareProfile()
         healthMap = orchestrator.healthStatus()
         resolvedPaths = orchestrator.resolvedRuntimePaths()
+        nativeBottles = SteamWineBootstrapService.discoverExistingBottles(
+            libraryStorageURL: orchestrator.libraryStore.storageURL
+        )
         refreshShaderCacheSize()
+    }
+
+    func uninstallNativeBottle(_ bottleURL: URL) {
+        pendingUninstallBottle = nil
+        isUninstallingBottle = true
+        Task {
+            do {
+                try await orchestrator.uninstallNativeBottle(at: bottleURL)
+                await MainActor.run {
+                    isUninstallingBottle = false
+                    cacheStatusIsError = false
+                    statusBanner = "已完全卸载容器「\(bottleURL.lastPathComponent)」并清理关联游戏条目。"
+                    refreshDiagnostics()
+                }
+            } catch {
+                await MainActor.run {
+                    isUninstallingBottle = false
+                    cacheStatusIsError = true
+                    statusBanner = InstalledGameDiscoverySection.redactedMessage(error.localizedDescription)
+                }
+            }
+        }
     }
 
     var hasKnownActiveLaunch: Bool {

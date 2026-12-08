@@ -188,6 +188,9 @@ public final class HardwareAutoTuner: Sendable {
         if !candidates.contains(recommended) && recommended <= maxSafe {
             candidates.append(recommended)
         }
+        if hardware.performanceCores == 4 && !candidates.contains(3) && 3 <= maxSafe {
+            candidates.append(3)
+        }
         if !candidates.contains(maxSafe) {
             candidates.append(maxSafe)
         }
@@ -255,8 +258,8 @@ public final class HardwareAutoTuner: Sendable {
         )
     }
 
-    /// Aligns default gaming vCPU count to even Apple Silicon P-cores so Windows render/game
-    /// threads avoid stalling behind slower E-core lock holders (+77%~83% 1% Low FPS on 4P+6E M4).
+    /// Aligns default gaming vCPU count to even Apple Silicon P-cores so Windows desktop,
+    /// launchers, anti-cheat, and Prism translation never starve during heavy bursts.
     public static func recommendedVCPUCount(for hardware: HardwareProfileSnapshot) -> Int {
         let maxSafe = max(2, hardware.totalCores - 2)
         if hardware.performanceCores >= 4 {

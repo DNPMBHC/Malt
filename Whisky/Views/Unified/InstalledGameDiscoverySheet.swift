@@ -45,7 +45,9 @@ struct InstalledGameDiscoverySection: View {
             if isScanning {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在扫描容器开始菜单中的游戏入口…")
+                    Text(entry.engineKind == .nativeWine
+                         ? "正在扫描原生转译容器快捷方式、Program Files 与外置盘 D:\\…"
+                         : "正在扫描容器开始菜单中的游戏入口…")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -57,6 +59,11 @@ struct InstalledGameDiscoverySection: View {
                 candidatesListView
             }
         }
+        .onAppear {
+            if entry.engineKind == .nativeWine && !hasSearched && !isScanning {
+                scanCandidates()
+            }
+        }
     }
 
     private var keywordAndScanBar: some View {
@@ -64,7 +71,12 @@ struct InstalledGameDiscoverySection: View {
             Text("搜索关键词")
                 .font(.subheadline.weight(.medium))
             HStack(spacing: 10) {
-                TextField("输入游戏名或英文关键词，如 VALORANT", text: $searchQuery)
+                TextField(
+                    entry.engineKind == .nativeWine
+                        ? "输入关键词（留空显示容器内全部已安装程序）"
+                        : "输入游戏名或英文关键词，如 VALORANT",
+                    text: $searchQuery
+                )
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("游戏入口搜索关键词")
                     .disabled(isScanning || isRegistering)
@@ -75,7 +87,9 @@ struct InstalledGameDiscoverySection: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(isScanning || isRegistering)
             }
-            Text("请先在安装窗口完成安装并保持 Windows 已登录，再点击扫描；系统不会自动替你选中候选。")
+            Text(entry.engineKind == .nativeWine
+                 ? "完成安装后点击扫描，将自动解析容器内桌面/开始菜单快捷方式、Program Files 及外置盘 D:\\ 中的主程序。"
+                 : "请先在安装窗口完成安装并保持 Windows 已登录，再点击扫描；系统不会自动替你选中候选。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -219,6 +233,9 @@ struct InstalledGameDiscoverySection: View {
                 )
                 await MainActor.run {
                     candidates = found
+                    if entry.engineKind == .nativeWine {
+                        selectedCandidateID = found.first?.id
+                    }
                     hasSearched = true
                     isScanning = false
                 }

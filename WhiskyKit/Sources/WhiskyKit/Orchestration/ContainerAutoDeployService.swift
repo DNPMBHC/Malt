@@ -71,8 +71,7 @@ public final class ContainerAutoDeployService: ObservableObject, @unchecked Send
         let dataDir = standardized.appending(path: "Data", directoryHint: .isDirectory)
         try fileManager.createDirectory(at: dataDir, withIntermediateDirectories: true)
         do {
-            let vmUUID = UUID().uuidString.uppercased()
-            let diskUUID = UUID().uuidString.uppercased()
+            let vmUUID = UUID().uuidString.uppercased(), diskUUID = UUID().uuidString.uppercased()
             try await diskCompactor.createSparseQCow2(
                 at: dataDir.appending(path: "\(diskUUID).qcow2"), sizeGiB: diskSizeGiB
             )
@@ -90,21 +89,18 @@ public final class ContainerAutoDeployService: ObservableObject, @unchecked Send
             let preset = UnifiedLaunchSettings.containerPreset(settings.presetTier, hardware: hardware)
             let cpuCount = settings.virtualCPUCount ?? preset.virtualCPUCount
             let fpsLimit = min(ContainerProvisioningConstants.fpsLimitDefault, max(60, hardware.displayRefreshRateHz))
-            let queues = HardwareAutoTuner.recommendedVirtIOBlockQueues(forVCPUCount: cpuCount)
             let spec = ContainerAutoDeployConfigBuilder.Spec(
                 vmUUID: vmUUID, diskUUID: diskUUID,
                 containerName: standardized.deletingPathExtension().lastPathComponent,
                 cpuCount: cpuCount, memoryMiB: settings.memoryMiB ?? preset.memoryMiB,
-                fpsLimit: fpsLimit, virtioBlkQueues: queues
+                fpsLimit: fpsLimit,
+                virtioBlkQueues: HardwareAutoTuner.recommendedVirtIOBlockQueues(forVCPUCount: cpuCount)
             )
             try ContainerAutoDeployConfigBuilder.writeSkeletonConfigAndMetadata(
                 spec: spec, bundleURL: standardized, fileManager: fileManager
             )
             return vmUUID
-        } catch {
-            try? fileManager.removeItem(at: standardized)
-            throw error
-        }
+        } catch { try? fileManager.removeItem(at: standardized); throw error }
     }
 
     public func ejectInstallMedia(in bundleURL: URL) throws {
@@ -114,17 +110,8 @@ public final class ContainerAutoDeployService: ObservableObject, @unchecked Send
         try await diskCompactor.compactContainerSystemDisk(bundlePath: bundlePath, fileManager: fileManager)
     }
     public func deployNewContainer(request: AutoDeployRequest) async throws -> AutoDeployReport {
-        await MainActor.run {
-            self.isRunning = true
-            self.downloadProgress = nil
-            self.steps = Self.initialSteps()
-        }
-        defer {
-            Task { @MainActor in
-                self.isRunning = false
-                self.downloadProgress = nil
-            }
-        }
+        await MainActor.run { self.isRunning = true; self.downloadProgress = nil; self.steps = Self.initialSteps() }
+        defer { Task { @MainActor in self.isRunning = false; self.downloadProgress = nil } }
 
         let resolved = UnifiedRuntimeDiscovery.resolve(configuration: configuration, fileManager: fileManager)
         let bundleURL = normalizedBundleURL(for: request)
@@ -216,11 +203,9 @@ private extension ContainerAutoDeployService {
             return (report, msg)
         }
     }
-
     static func initialSteps() -> [AutoDeployStepReport] {
         AutoDeployStage.allCases.map { AutoDeployStepReport(stage: $0, state: .pending, detail: "等待执行") }
     }
-
     func normalizedBundleURL(for request: AutoDeployRequest) -> URL {
         let trimmed = request.containerName.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseName = trimmed.isEmpty ? "malt-win11-arm64" : trimmed
@@ -229,6 +214,10 @@ private extension ContainerAutoDeployService {
     }
 
     func prepareImage(request: AutoDeployRequest) async throws -> (URL, String) {
+        let dest = request.destinationDirectory.standardizedFileURL
+        let isoCacheDir = dest.path(percentEncoded: false).hasPrefix("/Volumes/")
+            ? dest.appending(path: ".MaltISOCache", directoryHint: .isDirectory)
+            : WindowsImageBootstrapService.defaultISOCacheDirectory(fileManager: fileManager)
         switch request.imageSource {
         case let .localISO(url):
             let res = try bootstrapService.validateWindowsARM64ISO(
@@ -238,9 +227,18 @@ private extension ContainerAutoDeployService {
             return (res.isoURL, "本地镜像校验通过（\(res.formatSignature)，\(sizeGiB) GiB）。")
         case let .officialDownloadURL(url, expectedSHA256):
             let downloaded = try await bootstrapService.downloadOfficialISO(
-                from: url, expectedSHA256: expectedSHA256, fileManager: fileManager
+                from: url, expectedSHA256: expectedSHA256, destinationDirectory: isoCacheDir,
+                fileManager: fileManager
             ) { [weak self] progress in Task { @MainActor in self?.downloadProgress = progress } }
             return (downloaded, "官方 Windows 11 ARM64 镜像已下载并校验通过。")
+        case let .officialCatalog(language):
+            let catalog = WindowsOfficialCatalogService(commandRunner: commandRunner, fileManager: fileManager)
+            let result = try await catalog.prepareCatalogISO(
+                language: language, cacheDirectory: isoCacheDir,
+                minimumISOSizeBytes: request.minimumISOSizeBytes, bootstrapService: bootstrapService
+            ) { [weak self] progress in Task { @MainActor in self?.downloadProgress = progress } }
+            await MainActor.run { self.downloadProgress = nil }
+            return result
         }
     }
 
@@ -268,8 +266,15 @@ private extension ContainerAutoDeployService {
     func buildBootstrapMedia(
         request: AutoDeployRequest, windowsISO: URL, resolved: ResolvedRuntimePaths
     ) async throws -> (URL, String) {
+        var baseConfig = request.unattendedConfig
+        if case let .officialCatalog(language) = request.imageSource {
+            baseConfig.setupUILanguage = language.rawValue
+            baseConfig.locale = language.rawValue
+            baseConfig.timeZone = language.defaultTimeZone
+            baseConfig.autoDetectSetupLanguage = false
+        }
         let effectiveConfig = ContainerBootstrapPreflight.resolvedUnattendedConfig(
-            request.unattendedConfig, for: windowsISO, fileManager: fileManager
+            baseConfig, for: windowsISO, fileManager: fileManager
         )
         let requireDrivers = request.minimumISOSizeBytes >= 1_073_741_824
         let driver = try await ContainerBootstrapPreflight.resolveDriverDirectory(
@@ -296,8 +301,8 @@ private extension ContainerAutoDeployService {
             return fileManager.isExecutableFile(atPath: path) ? path : nil
         }
         guard let helper = resolved.containerHelperBinaryPath else { return nil }
-        let path = URL(filePath: helper).deletingLastPathComponent()
-            .appending(path: "utmctl").path(percentEncoded: false)
+        let ctlURL = URL(filePath: helper).deletingLastPathComponent().appending(path: "utmctl")
+        let path = ctlURL.path(percentEncoded: false)
         return fileManager.isExecutableFile(atPath: path) ? path : nil
     }
 
@@ -388,10 +393,7 @@ private extension ContainerAutoDeployService {
         let rep = AutoDeployReport(
             containerPath: containerPath, vmUUID: vmUUID, steps: steps, compactionReport: compaction, allPassed: true
         )
-        await MainActor.run {
-            self.lastReport = rep
-            self.isRunning = false
-        }
+        await MainActor.run { self.lastReport = rep; self.isRunning = false }
         return rep
     }
 }

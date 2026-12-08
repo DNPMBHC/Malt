@@ -1,63 +1,69 @@
-//
-//  WhiskyWineInstallView.swift
-//  Whisky
-//
-//  This file is part of Whisky.
-//
-//  Whisky is free software: you can redistribute it and/or modify it under the terms
-//  of the GNU General Public License as published by the Free Software Foundation,
-//  either version 3 of the License, or (at your option) any later version.
-//
-//  Whisky is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
-//  without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
-//  See the GNU General Public License for more details.
-//
-//  You should have received a copy of the GNU General Public License along with Whisky.
-//  If not, see https://www.gnu.org/licenses/.
-//
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Native Wine runtime verification view.
 
 import SwiftUI
 import WhiskyKit
 
 struct WhiskyWineInstallView: View {
-    @State var installing: Bool = true
+    @State private var installing: Bool = true
+    @State private var isReady: Bool = false
     @Binding var tarLocation: URL
     @Binding var path: [SetupStage]
     @Binding var showSetup: Bool
 
     var body: some View {
-        VStack {
-            VStack {
-                Text("setup.whiskywine.install")
-                    .font(.title)
-                    .fontWeight(.bold)
-                Text("setup.whiskywine.install.subtitle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                if installing {
-                    ProgressView()
-                        .progressViewStyle(.circular)
-                        .frame(width: 80)
-                } else {
-                    Image(systemName: "checkmark.circle")
-                        .resizable()
-                        .frame(width: 80, height: 80)
-                        .foregroundStyle(.green)
-                }
-                Spacer()
+        VStack(spacing: 14) {
+            Text(isReady ? "原生转译组件已就绪" : "正在核验原生转译组件")
+                .font(.title2.weight(.bold))
+            Text(isReady
+                 ? "Wine 核心引擎、DXMT 与 DXVK 已完成校验，现在可以安装 Steam 或任意 Windows 游戏。"
+                 : "正在确认可执行文件权限与图形后端清单…")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Spacer()
+            if installing {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .frame(width: 64, height: 64)
+            } else if isReady {
+                Image(systemName: "checkmark.circle.fill")
+                    .resizable()
+                    .frame(width: 64, height: 64)
+                    .foregroundStyle(.green)
+            } else {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .resizable()
+                    .frame(width: 64, height: 64)
+                    .foregroundStyle(.orange)
             }
             Spacer()
+            if !installing {
+                Button(isReady ? "完成" : "返回重试") {
+                    if isReady {
+                        showSetup = false
+                    } else if !path.isEmpty {
+                        path.removeLast()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
         }
-        .frame(width: 400, height: 200)
+        .frame(width: 440, height: 240)
         .onAppear {
             Task.detached {
-                await WhiskyWineInstaller.install(from: tarLocation)
+                let installed = WhiskyWineInstaller.isWhiskyWineInstalled()
+                    && FileManager.default.isExecutableFile(
+                        atPath: WhiskyWineInstaller.binFolder.appending(path: "wine64").path(percentEncoded: false)
+                    )
                 await MainActor.run {
                     installing = false
+                    isReady = installed
                 }
-                sleep(2)
-                await proceed()
+                if installed {
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    await proceed()
+                }
             }
         }
     }

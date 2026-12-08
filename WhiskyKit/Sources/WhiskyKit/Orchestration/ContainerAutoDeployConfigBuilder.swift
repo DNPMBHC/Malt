@@ -48,6 +48,7 @@ public struct AutoDeployStepReport: Identifiable, Codable, Equatable, Sendable {
 public enum AutoDeployImageSource: Equatable, Sendable {
     case localISO(URL)
     case officialDownloadURL(URL, expectedSHA256: String?)
+    case officialCatalog(language: WindowsOfficialLanguage)
 }
 
 /// User request parameters for one-click Windows 11 ARM64 container creation and optimization.
@@ -260,8 +261,6 @@ enum ContainerAutoDeployConfigBuilder {
     private static func makeQEMUSection(fpsLimit: Int, queues: Int) -> [String: Any] {
         [
             "AdditionalArguments": [
-                "-object", "iothread,id=iothread0",
-                "-global", "virtio-blk-pci.iothread=iothread0",
                 "-global", "virtio-blk-pci.num-queues=\(queues)"
             ],
             "BalloonDevice": false,

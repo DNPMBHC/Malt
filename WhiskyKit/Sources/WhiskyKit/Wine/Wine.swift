@@ -20,9 +20,9 @@ import Foundation
 import os.log
 
 public class Wine {
-    /// Path to the `wine64` binary
-    public static let wineBinary: URL = WhiskyWineInstaller.binFolder.appending(path: "wine64")
-    private static let wineserverBinary: URL = WhiskyWineInstaller.binFolder.appending(path: "wineserver")
+    /// Dynamic path to the `wine64` binary (honors runtime custom location changes immediately).
+    public static var wineBinary: URL { WhiskyWineInstaller.binFolder.appending(path: "wine64") }
+    private static var wineserverBinary: URL { WhiskyWineInstaller.binFolder.appending(path: "wineserver") }
 
     /// Run a process on a executable file given by the `executableURL`
     private static func runProcess(

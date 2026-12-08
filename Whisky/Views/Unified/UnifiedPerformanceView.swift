@@ -217,10 +217,11 @@ extension UnifiedPerformanceView {
     }
 
     private var vcpuPickerSection: some View {
-        AppAdaptiveRow {
+        let rec = HardwareAutoTuner.recommendedVCPUCount(for: hardware)
+        return AppAdaptiveRow {
             VStack(alignment: .leading, spacing: 2) {
                 Text("容器 vCPU").font(.subheadline)
-                Text("本机共 \(hardware.performanceCores) 大核 + \(hardware.efficiencyCores) 小核；反作弊网游建议 6–8 核防加载饥饿。")
+                Text("本机 \(hardware.performanceCores)P+\(hardware.efficiencyCores)E；推荐 \(rec) 核（对齐大核数量，兼顾加载与流畅度）。")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } trailing: {
@@ -230,7 +231,7 @@ extension UnifiedPerformanceView {
             )) {
                 Text("沿用运行环境配置").tag(0)
                 ForEach(safeVCPUOptions, id: \.self) { cores in
-                    Text(cores == safeVCPUOptions.last ? "\(cores) 核（推荐稳定）" : "\(cores) 核").tag(cores)
+                    Text(cores == rec ? "\(cores) 核（推荐）" : "\(cores) 核").tag(cores)
                 }
                 if preferences.hasCPUOverride && !safeVCPUOptions.contains(preferences.recommendedVCPU) {
                     Text("旧配置需重新选择").tag(preferences.recommendedVCPU).disabled(true)
